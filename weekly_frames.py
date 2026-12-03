@@ -49,6 +49,8 @@ this script writes only under archive/weekly/ and logs/):
                                             the final weeks' frames (the videos' input)
   archive/weekly/video/dem_weekly.mp4, waterlines_weekly.mp4 (+ <series>_frames.txt, the
                                             ffmpeg concat list used)
+  archive/weekly/rebuilt/<monday>_<stamp>/   what `rebuild` replaced (a final week's folder, its
+                                            frames, the videos, state.json; backup.json)
   logs/weekly_frames.lock                   this script's own lock
 The weekly grids never go into archive/dems (dem_change.py --series reads
 every dem_*_7d file there).
@@ -61,6 +63,11 @@ Usage:
         every ended week from the ground file's first date (resumable)
     python3 weekly_frames.py respec --base BASE
         re-freeze the look from the settings and the ground file and redraw every frame
+    python3 weekly_frames.py rebuild --base BASE --week MONDAY [--week ...] [--dry-run] [--force] [--have-lock]
+        rebuild FINAL weeks from the current ground file (after a re-detection re-made it): the old
+        outputs kept in archive/weekly/rebuilt/<monday>_<stamp>/ first, the frozen look kept, the
+        week's frames replaced and the videos re-made; rows unchanged since its build: nothing done
+        (unless --force). Undo: rebuild --base BASE --restore archive/weekly/rebuilt/<monday>_<stamp>
     python3 weekly_frames.py status --base BASE
         read only: the look, the weeks by status, the videos
 Settings: BASE/weekly_frames_settings.conf (see weekly_frames_settings.conf.example).
@@ -1203,8 +1210,9 @@ def publish_week(ctx, W):
             copy_atomic(wd / FRAME_PNG[s], ctx.out / "frames" / s / f"{W['sunday']}_week.png")
 
 
-def build_week(ctx, info, monday):
-    """(Re)builds one week that is not final: its DEM when its rows changed, its points, both frames. -> record."""
+def build_week(ctx, info, monday, force=False):
+    """(Re)builds one week that is not final (or a final one, by `rebuild`): its DEM when its rows changed (or
+    force), its points, both frames. -> record."""
     wd = week_dir(ctx, monday)
     sun = sunday_of(monday)
     prev = read_json(wd / "week.json", {}) or {}
@@ -1217,7 +1225,7 @@ def build_week(ctx, info, monday):
     latest_in = max(days) if days else None
     thru = min(info["latest"], sun) if info.get("latest") else None
     rebuilt = False
-    if prev.get("fingerprint") != fp or prev.get("dem_rc") not in (0, 3, 4) or (
+    if force or prev.get("fingerprint") != fp or prev.get("dem_rc") not in (0, 3, 4) or (
             prev.get("cells") and not Path(str(stem) + "_dem.asc").exists()):
         wd.mkdir(parents=True, exist_ok=True)
         for p in wd.glob(f"wk_{monday}_{sun}_*"):
@@ -1585,6 +1593,162 @@ def cmd_backfill(ctx, d_from=None, d_to=None, dry_run=False):
         unlock(own)
 
 
+REBUILT = "rebuilt"                # archive/weekly/rebuilt/<monday>_<UTC stamp>/: what a `rebuild` replaced
+
+
+def backup_week(ctx, monday):
+    """Copies all a rebuild of a final week replaces (weeks/<monday>/, frames/<series>/<sunday>_week.png, the
+    videos and their concat lists, state.json; times kept) into archive/weekly/rebuilt/<monday>_<UTC stamp>/.
+    -> that folder."""
+    sun = sunday_of(monday)
+    bdir = ctx.out / REBUILT / f"{monday}_{ctx.now.astimezone(UTC):%Y%m%dT%H%M%SZ}"
+    if bdir.exists():
+        raise FileExistsError(f"{bdir.relative_to(ctx.base)} exists already")
+    items = [(week_dir(ctx, monday), bdir / "weeks" / monday)]
+    items += [(ctx.out / "frames" / s / f"{sun}_week.png", bdir / "frames" / s / f"{sun}_week.png") for s in SERIES]
+    items += [(ctx.out / "video" / n, bdir / "video" / n)
+              for n in list(VIDEO_NAMES.values()) + [f"{s}_frames.txt" for s in SERIES]]
+    items += [(ctx.out / "state.json", bdir / "state.json")]
+    saved = []
+    for src, dst in items:
+        if src.is_dir():
+            shutil.copytree(str(src), str(dst))
+        elif src.is_file():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(str(src), str(dst))
+        else:
+            continue
+        saved.append(str(src.relative_to(ctx.out)))
+    write_json(bdir / "backup.json", {"monday": monday, "sunday": sun, "made_utc": iso_z(ctx.now), "saved": saved,
+                                      "restore": f"weekly_frames.py rebuild --base BASE --restore "
+                                                 f"{bdir.relative_to(ctx.base)}"})
+    return bdir
+
+
+def restore_week(ctx, bdir, dry_run=False):
+    """Puts a backup_week folder back: the week's folder, its final frames, the videos and their lists, the week's
+    status and the videos' record in state.json; the videos are then rebuilt only if their frames differ.
+    dry_run: says what it would put back; writes nothing."""
+    bdir = Path(bdir) if Path(bdir).is_absolute() else ctx.base / bdir
+    meta = read_json(bdir / "backup.json")
+    if not isinstance(meta, dict) or not DATE_RE.match(str(meta.get("monday") or "")) \
+            or bdir.resolve().parent != (ctx.out / REBUILT).resolve():
+        ctx.say(f"ERROR: {bdir}: not a backup of `rebuild` (archive/weekly/{REBUILT}/<monday>_<stamp>/backup.json)")
+        return 1
+    m, sun = meta["monday"], meta["sunday"]
+    old_state = read_json(bdir / "state.json", {}) or {}
+    if dry_run:
+        cur = (read_json(ctx.out / "state.json", {}) or {}).get("weeks") or {}
+        ctx.say(f"weekly frames: would restore week {m}..{sun} from {bdir.relative_to(ctx.base)} "
+                f"({cur.get(m) or 'not built'} now, {(old_state.get('weeks') or {}).get(m) or 'not built'} in the "
+                f"backup: {', '.join(meta.get('saved') or []) or 'nothing saved'}) (dry run: nothing is written)")
+        return 0
+    st = load_state(ctx)
+    wd = week_dir(ctx, m)
+    if (bdir / "weeks" / m).is_dir():
+        shutil.rmtree(str(wd), ignore_errors=True)
+        shutil.copytree(str(bdir / "weeks" / m), str(wd))
+    for s in SERIES:
+        src = bdir / "frames" / s / f"{sun}_week.png"
+        if src.is_file():
+            shutil.copy2(str(src), str(ctx.out / "frames" / s / f"{sun}_week.png"))
+    for n in list(VIDEO_NAMES.values()) + [f"{s}_frames.txt" for s in SERIES]:
+        src = bdir / "video" / n
+        if src.is_file():
+            shutil.copy2(str(src), str(ctx.out / "video" / n))
+    if m in (old_state.get("weeks") or {}):
+        st["weeks"][m] = old_state["weeks"][m]
+    for s in SERIES:
+        if s in (old_state.get("videos") or {}):
+            st["videos"][s] = old_state["videos"][s]
+    ctx.spec = load_spec(ctx.base)
+    ctx.say(f"weekly frames: week {m}..{sun} restored from {bdir.relative_to(ctx.base)} "
+            f"({st['weeks'].get(m)})")
+    if ctx.spec:
+        build_videos(ctx)
+    save_state(ctx)
+    return 0
+
+
+def cmd_rebuild(ctx, weeks, dry_run=False, force=False, restore=None):
+    """Rebuilds FINAL (or empty) weeks from the current ground file on request (e.g. after a re-detection re-made
+    the ground file): the old outputs are kept in archive/weekly/rebuilt/<monday>_<stamp>/ first; the frozen look
+    (frame_spec.json) is kept; frames/<series>/<sunday>_week.png are replaced and the videos rebuilt. A week whose
+    rows did not change since its build is not rebuilt unless --force."""
+    for n in ctx.setting_notes:
+        ctx.note(n)
+    own = None
+    if not dry_run:
+        own = take_own_lock(ctx)
+        if not own:
+            ctx.say("ERROR: another weekly_frames.py run is busy (logs/weekly_frames.lock): try again later")
+            return 1
+    try:
+        if restore:
+            return restore_week(ctx, restore, dry_run=dry_run)
+        spec = load_spec(ctx.base)
+        if spec is None:
+            ctx.say("ERROR: no frame spec (archive/weekly/frame_spec.json): no final week to rebuild")
+            return 1
+        st = read_json(ctx.out / "state.json") if dry_run else load_state(ctx)
+        st = st if isinstance(st, dict) else {"weeks": {}}
+        todo = []
+        for m in sorted(set(weeks)):
+            b = blind_in_week(m)
+            if b:
+                ctx.say(f"weekly frames: week {m}..{sunday_of(m)} skipped: it contains the blind date {b}")
+            elif d_of(m).weekday() != 0:
+                ctx.say(f"ERROR: --week {m} is not a Monday (its week is {d_iso(monday_of(d_of(m)))})")
+                return 1
+            elif (st.get("weeks") or {}).get(m) not in ("final", "empty"):
+                ctx.say(f"weekly frames: week {m}..{sunday_of(m)} is not final "
+                        f"({(st.get('weeks') or {}).get(m) or 'never built'}): not rebuilt (the daily step "
+                        "rebuilds an open week when its rows change; `backfill` builds a missing one)")
+            else:
+                todo.append(m)
+        if not todo:
+            return 0
+        info, why = read_ground(ctx, todo[0], sunday_of(todo[-1]), copy=not dry_run)
+        if info is None:
+            ctx.say(f"ERROR: {why}")
+            return 1
+        if not dry_run:
+            ctx.spec = _existing_spec(ctx)            # the frozen look, never re-made here
+        n = 0
+        for m in todo:
+            prev = read_json(week_dir(ctx, m) / "week.json", {}) or {}
+            fp = week_fingerprint(ctx, info, m)
+            status, _ = decide_status(m, ctx.today, info["latest"], ctx.cfg["WEEKLY_MAX_WAIT_DAYS"])
+            rows = sum(v[0] for d, v in info["dates"].items() if m <= d <= sunday_of(m))
+            if status != "final":
+                ctx.say(f"weekly frames: week {m}..{sunday_of(m)}: the ground file no longer makes it final "
+                        f"({status}; latest date {info['latest']}): not rebuilt")
+                continue
+            if prev.get("fingerprint") == fp and not force:
+                ctx.say(f"weekly frames: week {m}..{sunday_of(m)}: its {rows} ground row(s) are unchanged since its "
+                        f"build ({prev.get('built_utc')}): not rebuilt (is the ground file re-made yet? --force "
+                        "rebuilds anyway)")
+                continue
+            if dry_run:
+                ctx.say(f"weekly frames: would rebuild final week {m}..{sunday_of(m)} ({rows} ground row(s); "
+                        f"rows {'changed' if prev.get('fingerprint') != fp else 'unchanged, --force'})")
+                continue
+            bdir = backup_week(ctx, m)
+            ctx.say(f"weekly frames: week {m}..{sunday_of(m)}: old outputs kept in {bdir.relative_to(ctx.base)}")
+            W = build_week(ctx, info, m, force=True)
+            W.update(rebuilt_utc=iso_z(ctx.now), rebuilt_backup=str(bdir.relative_to(ctx.base)))
+            write_json(week_dir(ctx, m) / "week.json", W)
+            n += 1
+        if n:
+            build_videos(ctx)
+            save_state(ctx)
+        return 1 if ctx.warnings else 0
+    finally:
+        if not dry_run:
+            clean_work(ctx)
+        unlock(own)
+
+
 def cmd_respec(ctx):
     for n in ctx.setting_notes:
         ctx.note(n)
@@ -1680,11 +1844,12 @@ def parse_args(argv):
     for name, help_ in (("daily", "the cron's step: once per UTC date"),
                         ("backfill", "every ended week from the ground file's first date"),
                         ("respec", "re-freeze the look and redraw every frame"),
+                        ("rebuild", "rebuild FINAL weeks from the current ground file (old outputs backed up)"),
                         ("status", "read only: the look, the weeks, the videos")):
         p = sub.add_parser(name, help=help_)
         p.add_argument("--base", required=True, help="the waterline folder (BASE)")
         p.add_argument("--now", help=argparse.SUPPRESS)          # tests: the run's UTC time (ISO)
-        if name in ("daily", "backfill", "respec"):
+        if name in ("daily", "backfill", "respec", "rebuild"):
             p.add_argument("--have-lock", action="store_true",
                            help="the caller (the cron) holds the cron's lock: read the ground file directly")
         if name == "daily":
@@ -1693,19 +1858,26 @@ def parse_args(argv):
             p.add_argument("--from", dest="d_from", help="first date (YYYY-MM-DD; its week)")
             p.add_argument("--to", dest="d_to", help="last date (YYYY-MM-DD; its week, if it has ended)")
             p.add_argument("--dry-run", action="store_true", help="say what would be built; write nothing")
+        if name == "rebuild":
+            g = p.add_mutually_exclusive_group(required=True)
+            g.add_argument("--week", dest="weeks", action="append", metavar="MONDAY",
+                           help="a final week by its Monday (YYYY-MM-DD); repeatable")
+            g.add_argument("--restore", metavar="DIR", help="put back a backup (archive/weekly/rebuilt/<monday>_<stamp>)")
+            p.add_argument("--force", action="store_true", help="rebuild even when the week's rows did not change")
+            p.add_argument("--dry-run", action="store_true", help="say what would be rebuilt; write nothing")
     a = ap.parse_args(argv)
     if not a.cmd:
         ap.print_help()
         sys.exit(1)
-    for k in ("d_from", "d_to"):
-        v = getattr(a, k, None)
+    for k, v in [(k, getattr(a, k, None)) for k in ("d_from", "d_to")] + [("--week", w) for w in
+                                                                            (getattr(a, "weeks", None) or [])]:
         if v is not None:
             try:
                 d_of(v)
             except ValueError:
-                ap.error(f"--{k[2:]} {v!r}: not a date (YYYY-MM-DD)")
+                ap.error(f"--{k.lstrip('-d_')} {v!r}: not a date (YYYY-MM-DD)")
             if not DATE_RE.match(v):
-                ap.error(f"--{k[2:]} {v!r}: not a date (YYYY-MM-DD)")
+                ap.error(f"--{k.lstrip('-d_')} {v!r}: not a date (YYYY-MM-DD)")
     return a
 
 
@@ -1735,6 +1907,8 @@ def main(argv=None, runner=None, now=None):
             return cmd_daily(ctx, force=a.force)
         if a.cmd == "backfill":
             return cmd_backfill(ctx, a.d_from, a.d_to, a.dry_run)
+        if a.cmd == "rebuild":
+            return cmd_rebuild(ctx, a.weeks or [], a.dry_run, a.force, a.restore)
         return cmd_respec(ctx)
     except Exception as exc:                         # never a traceback into the cron's log without a WARNING
         import traceback

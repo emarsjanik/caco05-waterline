@@ -37,7 +37,7 @@ EST in winter. The same split already applies to every 7-day DEM.
 | `final` | the ground file covers the Sunday (it holds points of a later date), or `WEEKLY_MAX_WAIT_DAYS` (7) days have passed since the Sunday. In the second case the stamp is `data through <date>` | `archive/weekly/frames/{dem,waterlines}/<sunday>_week.png` (the videos' input) |
 | `empty` | a final week with no DEM: no points, the day test rejected every camera-day, or fewer than 10 cells. Its frames say `EMPTY` and why, so the timeline stays continuous | as `final` |
 
-A final week is never rebuilt. `respec` (section 6) only redraws it.
+A final week is never rebuilt by the daily step or the backfill. `respec` (section 6) only redraws it; `rebuild` (section 7b) rebuilds one on request, after a re-detection re-made the ground file.
 
 A provisional week is rebuilt only when its ground rows change: their number, or their content (a digest of
 the rows, so a ground file the cron re-processed with the same rows but other elevations rebuilds it too). A
@@ -62,6 +62,7 @@ Everything is under `BASE/archive/weekly/` (BASE = `/mnt/I2Rgus_Data/waterline` 
 | `frames/dem/`, `frames/waterlines/` | `<sunday>_week.png` of every final week |
 | `video/` | `dem_weekly.mp4`, `waterlines_weekly.mp4`, and the ffmpeg concat lists used (`<series>_frames.txt`) |
 | `work/` | a working copy of the ground rows, removed at the end of each run |
+| `rebuilt/<monday>_<stamp>/` | what `rebuild` replaced (section 7b): the week's folder, its two final frames, both videos and their lists, `state.json`, and `backup.json` naming the restore command |
 
 The script also writes `logs/weekly_frames.lock`, its own lock. It writes nothing else.
 
@@ -176,6 +177,30 @@ none.
 - `--dry-run` writes nothing.
 
 The daily step then carries on from where the backfill stopped.
+
+## 7b. Rebuilding a final week (after a re-detection)
+
+A final week is made once. When its detections were re-made afterwards (e.g. `redetect_c2.py`, the c2
+re-detection with the new search window, docs/VALIDATION.md 2.13), the cron re-makes the ground file on its next
+run, the current week follows by itself, and a final week is rebuilt only on request:
+
+    python3 weekly_frames.py rebuild --base /mnt/I2Rgus_Data/waterline --week 2026-11-23 --dry-run
+    python3 weekly_frames.py rebuild --base /mnt/I2Rgus_Data/waterline --week 2026-11-23
+
+- `--week` is the week's Monday (repeatable). Only a week that is `final` or `empty` in `state.json` is
+  rebuilt; an open week is left to the daily step, and a week the current ground file no longer makes final is
+  refused.
+- A week whose ground rows did not change since its build is not rebuilt and nothing is written (the ground
+  file not re-made yet?); `--force` rebuilds it anyway.
+- First its old outputs are copied (times kept) into `rebuilt/<monday>_<UTC stamp>/`: the week's folder, both
+  `<sunday>_week.png`, both videos and their lists, and `state.json`. Then the DEM is rebuilt with the cron's
+  options, both frames are redrawn with the **frozen look** (`frame_spec.json` is never re-made) and published
+  again, and both videos are re-made.
+- Undo: `python3 weekly_frames.py rebuild --base /mnt/I2Rgus_Data/waterline --restore archive/weekly/rebuilt/<monday>_<stamp>`
+  puts the folder, the frames, the videos and their record in `state.json` back (with `--dry-run` it only says
+  what it would put back).
+- It waits for the cron's lock like the backfill (`--have-lock` when the caller holds it, as `redetect_c2.py
+  --downstream` does). Storm frames are not touched (they are storm_watch.py's, drawn once).
 
 ## 8. Settings
 

@@ -26,6 +26,9 @@ only; nothing named for that date is created or opened (an audit hook watches ev
       hand, missed weeks capped per daily run, re-processed rows rebuild an open week, the failed-build retry
       wording
   T9  four frames an hour (the extra :15/:45 timex): every line and point of the week kept, the week final
+  T10 rebuild: a FINAL week rebuilt on request after the ground file was re-made (a c2 re-detection): rows
+      unchanged -> nothing; not a Monday / an open week refused; dry run writes nothing; the old outputs
+      backed up, the frozen look kept, the frames and both videos re-made; --restore; --force
 Every command's writes are checked to land under archive/weekly/ or logs/.
 """
 
@@ -996,12 +999,117 @@ def t8():
               f"({s})")
 
 
+# --------------------------------------------------------------------------------------------
+# T10
+# --------------------------------------------------------------------------------------------
+
+def write_ground_by_day(base, days, c2_shift=None):
+    """As write_ground, one random stream per date (so a date's rows change only when asked); c2_shift: {date: m}
+    added to the c2 rows of that date (a re-detection of c2 with another search window)."""
+    rows = []
+    for d in days:
+        rng = np.random.RandomState(int(d.replace("-", "")) % 100000)
+        rows += rows_for(d, rng, cams=("c1",))
+        rng = np.random.RandomState(int(d.replace("-", "")) % 100000 + 7)
+        rows += rows_for(d, rng, cams=("c2",), shift=(c2_shift or {}).get(d, 0.0))
+    (base / "contour_points_ground.csv").write_text(GHEAD + "\n" + "\n".join(rows) + "\n")
+
+
+def t10():
+    print("T10 rebuild: a FINAL week rebuilt from a re-made ground file on request, old outputs kept, restore")
+    with tempfile.TemporaryDirectory() as tmp:
+        base = make_base(tmp, settings="WEEKLY_SIZE=320x240\n")
+        calls = []
+        runner = fake_runner(calls)
+        days = dates("2026-11-16", "2026-12-01")
+        write_ground_by_day(base, days)
+        rc, out = run(base, ["backfill"], "2026-12-02T10:00:00Z", runner)
+        rc2, out2 = run(base, ["daily", "--have-lock"], "2026-12-02T17:00:00Z", runner)
+        st = json.loads((base / "archive/weekly/state.json").read_text())
+        check(rc == 0 and rc2 == 0 and st["weeks"] == {"2026-11-16": "final", "2026-11-23": "final",
+                                                        "2026-11-30": "current"},
+              f"set-up: weeks 16-22 and 23-29 Nov FINAL, 30 Nov.. current ({st['weeks']})")
+        W = base / "archive/weekly"
+        spec0 = (W / "frame_spec.json").read_bytes()
+        old = {k: (W / k).read_bytes() for k in ("frames/dem/2026-11-29_week.png",
+                                                  "frames/waterlines/2026-11-29_week.png",
+                                                  "frames/waterlines/2026-11-22_week.png",
+                                                  "video/waterlines_weekly.mp4", "weeks/2026-11-23/week.json")}
+        vid0 = json.loads((W / "state.json").read_text())["videos"]
+        # nothing changed yet: not rebuilt, nothing written
+        before = tree(base)
+        n = len(calls)
+        rc, out = run(base, ["rebuild", "--week", "2026-11-23"], "2026-12-03T10:00:00Z", runner)
+        check(rc == 0 and "are unchanged since its build" in out and len(calls) == n and tree(base) == before,
+              "rows unchanged (the ground file not re-made yet): not rebuilt, nothing written")
+        rc, out = run(base, ["rebuild", "--week", "2026-11-24"], "2026-12-03T10:00:00Z", runner)
+        check(rc == 1 and "not a Monday" in out and tree(base) == before, "--week must be a Monday")
+        rc, out = run(base, ["rebuild", "--week", "2026-11-30"], "2026-12-03T10:00:00Z", runner)
+        check(rc == 0 and "is not final (current)" in out and tree(base) == before and len(calls) == n,
+              "an open week is left to the daily step")
+        # c2 re-detected over 23 Nov - 1 Dec: the cron re-made the ground file
+        write_ground_by_day(base, days, c2_shift={d: 0.3 for d in dates("2026-11-23", "2026-12-01")})
+        before = tree(base)
+        rc, out = run(base, ["rebuild", "--week", "2026-11-23", "--dry-run"], "2026-12-03T10:00:00Z", runner)
+        check(rc == 0 and "would rebuild final week 2026-11-23..2026-11-29" in out and tree(base) == before
+              and len(calls) == n, "--dry-run: says what it would rebuild, writes nothing")
+        rc, out = run(base, ["rebuild", "--week", "2026-11-23", "--week", "2026-11-16"], "2026-12-03T10:00:00Z",
+                      runner)
+        after = tree(base)
+        changed, bad = writes_ok(before, after)
+        built = [c[c.index("--start-date") + 1] for c in calls[n:]]
+        bk = sorted((W / "rebuilt").iterdir())
+        w23 = wk(base, "2026-11-23")
+        st = json.loads((W / "state.json").read_text())
+        check(rc == 0 and built == ["2026-11-23"] and "2026-11-16..2026-11-22: its" in out and len(bk) == 1
+              and bk[0].name == "2026-11-23_20261203T100000Z",
+              f"only the week whose rows changed is rebuilt ({built}); one backup folder ({[b.name for b in bk]})")
+        check(w23["status"] == "final" and w23["rebuilt_backup"] == "archive/weekly/rebuilt/" + bk[0].name
+              and st["weeks"]["2026-11-23"] == "final" and (W / "frame_spec.json").read_bytes() == spec0
+              and wf.png_text(W / "frames/dem/2026-11-29_week.png").get("weekly_frames_spec")
+              == json.loads(spec0)["hash"] and wf.png_size(W / "frames/dem/2026-11-29_week.png") == (320, 240),
+              "still FINAL, the frozen look kept (frame_spec.json unchanged, same hash and size)")
+        check((W / "frames/waterlines/2026-11-29_week.png").read_bytes() != old["frames/waterlines/2026-11-29_week.png"]
+              and (W / "frames/waterlines/2026-11-22_week.png").read_bytes()
+              == old["frames/waterlines/2026-11-22_week.png"]
+              and all((bk[0] / k).read_bytes() == v for k, v in old.items() if "11-22" not in k),
+              "frames/<series>/2026-11-29_week.png replaced; 16-22 Nov untouched; the old frames, video and week.json "
+              "in the backup")
+        check(st["videos"]["waterlines"]["built_utc"] == "2026-12-03T10:00:00Z"
+              and st["videos"]["dem"]["built_utc"] == "2026-12-03T10:00:00Z" and "video waterlines_weekly.mp4 rebuilt"
+              in out, "both videos re-made")
+        check(not bad and not (W / "work").exists(), f"every write under archive/weekly or logs ({bad[:3]})")
+        # restore: its dry run first writes nothing (and takes no lock)
+        before = tree(base)
+        rc, out = run(base, ["rebuild", "--restore", "archive/weekly/rebuilt/" + bk[0].name, "--dry-run"],
+                      "2026-12-03T11:00:00Z", runner)
+        check(rc == 0 and "would restore week 2026-11-23..2026-11-29" in out and tree(base) == before,
+              "rebuild --restore --dry-run: says what it would put back, writes nothing")
+        rc, out = run(base, ["rebuild", "--restore", "archive/weekly/rebuilt/" + bk[0].name], "2026-12-03T11:00:00Z",
+                      runner)
+        st = json.loads((W / "state.json").read_text())
+        check(rc == 0 and all((W / k).read_bytes() == v for k, v in old.items()) and st["videos"] == vid0
+              and "rebuilt" not in out.replace("restored from archive/weekly/rebuilt", ""),
+              "--restore puts back the week, its frames, the videos and their record (no video re-made)")
+        # --force with unchanged rows
+        n = len(calls)
+        rc, out = run(base, ["rebuild", "--week", "2026-11-16", "--force"], "2026-12-03T12:00:00Z", runner)
+        check(rc == 0 and [c[c.index("--start-date") + 1] for c in calls[n:]] == ["2026-11-16"]
+              and (W / "rebuilt/2026-11-16_20261203T120000Z/weeks/2026-11-16/week.json").exists(),
+              "--force rebuilds a week whose rows did not change (backed up too)")
+        # the daily step leaves the rebuilt final week alone
+        n = len(calls)
+        rc, out = run(base, ["daily", "--have-lock"], "2026-12-04T17:00:00Z", runner)
+        check(rc == 0 and [c[c.index("--start-date") + 1] for c in calls[n:]] == ["2026-11-30"],
+              "the next daily run builds only the current week")
+
+
 def main():
     os.environ["MPLCONFIGDIR"] = tempfile.mkdtemp(prefix="mpl_wf_")
     os.environ.setdefault("MPLBACKEND", "Agg")
     wf.local_now = lambda: datetime(2026, 1, 1, 3, 0)       # far from every station job
     t_all = time.time()
-    for t in (t1, t2, t3, t4, t5, t6, t7, t8, t9):
+    for t in (t1, t2, t3, t4, t5, t6, t7, t8, t9, t10):
         t()
     shutil.rmtree(os.environ["MPLCONFIGDIR"], ignore_errors=True)
     print(f"\n{str(len(FAILED)) + ' check(s) FAILED' if FAILED else 'all weekly frames tests passed'} "

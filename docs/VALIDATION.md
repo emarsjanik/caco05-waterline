@@ -1189,13 +1189,93 @@ holds more plain sand), so some frames pass the signal test that did not before.
 - Weak edges at low tide on clear days: on 28 Nov 12:30-14:30 and 29 Nov 13:00 the line stays cut at
   about column 870 with every window, and the solver then runs flat across open water (flagged
   no-signal, or trimmed by extract as implausibly straight).
-- Lines detected before the change stay as they were, unless those days are detected again.
+- Lines detected before the change stay as they were, unless those days are detected again
+  (`redetect_c2.py`, below).
 
 **Check after the change:** the weekly c2 map and the `c2 search window:` line in
 `logs/timex_cron.log`; the consistency step's dropped-line counts for c2 against the weeks before
 (a wrong near-field line would sit far from the other lines of its level). **To stop it:**
 `touch detector_c2_window.off` in the waterline folder (logged as off); remove that file to use the
 window again. Tests: `test_station_overlay.py` part i.
+
+**Re-detecting the days before the change (`redetect_c2.py`, by hand on CACO-05).** The cron archives
+with `cp -pn`, so a frame detected before 3 Dec 2026 keeps its old c2 line. `redetect_c2.py` detects the
+c2 timex of a range of complete UTC days again, as the cron now detects them, and puts the results in
+`archive/processed_timex` in place of the old ones (23 Nov 2026 on: the week of the weekly map above).
+In the waterline folder, as argus_user, after the 20:55 cron run has finished (e.g. 21:15 local on 3 Dec,
+which is 4 Dec UTC, so 3 Dec is a complete UTC day):
+
+    python3 redetect_c2.py --from 2026-11-23 --to 2026-12-03 --dry-run      # the plan and its time; changes nothing
+    nohup python3 redetect_c2.py --from 2026-11-23 --to 2026-12-03 --yes > ~/redetect_c2.out 2>&1 &
+    tail -f ~/redetect_c2.out                                                # Ctrl-C stops only the tail
+
+- **When.** It holds the cron's lock (`.timex_cron.lock`, `flock -n`) for the whole detection, at
+  20-25 s a picture (`--sec-per-frame`, 25 by default): a few hundred pictures take 2-3 h. A cron run
+  meanwhile is SKIPPED, and `cleanup.sh` (19:45, 21:00) would then delete that afternoon's timex from
+  ImageProducts before any run archived or detected them (recoverable only from S3). So it refuses
+  when a waterline cron run (12:30, 19:25, 20:55 local) starts before its estimated end + 15 min, and
+  before each detector run it checks again at the rate measured so far and stops (nothing changed)
+  rather than hold the lock into a cron run. After 21:15 local nothing runs until 12:30. The dry run
+  prints the estimate and whether a run now would be refused. Run it under `nohup` (with `--yes`: there
+  is no terminal to answer y/N): a dropped SSH session would stop it. A SIGTERM stops it cleanly
+  (nothing changed while detecting; the scratch folder removed).
+- **Which days.** `--to` must reach the last UTC day the cron detected before `detector_c2_window.json`
+  was installed: the dry run prints a NOTE (with the command) when c2 detections after the range are
+  older than that file. Today (UTC) is never re-detected; re-detect such a day once it is complete.
+- It refuses (nothing done) with a `waterline_station.conf`, without `detector_c2_window.json` or with
+  `detector_c2_window.off`, with `TIMING_MODE` not legacy in the cron, under 2 GB free, while the
+  cron's lock is busy, or when a cron run is due (above).
+- Every c2 `*.timex.jpg` of `archive/images_timex` in the range (by its UTC epoch; empty pictures
+  skipped), day by day, in two detector runs a day as the cron does: :00/:30, then :15/:45. The cron's
+  options (`--image-suffix timex.jpg --timing-mode legacy --profile-json detector_c2_window.json`), with
+  its own scratch, input, output and debug folders under `work/redetect_<STAMP>/` (the debug images
+  deleted after each run, the folder removed at the end; `debug/` and the cron's scratch folders are
+  never used). The sequence's previous frame (at most 35 min before the day's first) goes into the
+  source folder as the blend's previous frame, as the cron seeds its extra run; its CSV is not taken
+  from that run. c1 is never given to the detector, nor a frame of the blind date 2024-10-23 (never
+  opened; its CSVs left as they are).
+- When every run has finished (a detector that exits non-zero stops it before any CSV changes), per
+  frame (a detector that reports more failures than it names stops it too): the old c2 CSV replaced by
+  the new one, keeping the old file time (so the step-4 check and
+  `station_status` still show when the detector last ran); a frame newly detected added (the picture's
+  time); a frame the new window discards has its old CSV removed, so the archive holds what the cron
+  now produces; a frame the detector failed on keeps its CSV. Every CSV replaced or removed is first
+  copied into `archive/redetect_backup/<STAMP>/processed_timex/`, with `manifest.csv` (frame, before,
+  after: sha1 or none, action), `README.txt` (the restore command) and `redetect.log` (it never writes
+  `logs/timex_cron.log`). c1 and frames outside the range are never touched. Run again on the same
+  range: a new backup, the same archive.
+- **The next cron run** rebuilds from the whole archive, by itself: the contour file (and `_qc`), the
+  ground file, the 7- and 30-day maps, the whole-archive and 7-day DEMs (map, GeoTIFF, the newest dated
+  copy), the newest change map, the current weekly week (on its next UTC date) and the station status.
+  A removed extra frame of the cron's 3-day window is tried again by its step 2b, with the same window.
+- **After that run**, the products made once:
+
+      python3 redetect_c2.py --downstream <STAMP> --dry-run
+      python3 redetect_c2.py --downstream <STAMP>
+
+  It refuses until `contour_points_ground.csv` is newer than the re-detection. Under the cron's lock it
+  backs up into the same backup folder (`dems/`) and rebuilds the dated DEMs `archive/dems/dem_<D>_7d_*`
+  whose window holds a re-detected day (all but the newest, which the cron re-made), with the cron's
+  options and a scratch stem, and the change map ending on each (`dem_change.py --b ... --rebuild`, as
+  the cron; an old change map ending on that date that it does not write again -- no adequate
+  reference now, or another one -- is removed, being backed up); then the final weeks of the range with
+  `weekly_frames.py rebuild --week <monday> --have-lock` (docs/WEEKLY_FRAMES.md 7b: backed up, the frozen
+  look kept, the videos re-made). It also refuses when a cron run is due. If a step fails (or it is
+  stopped), it says `NOT finished`: run the same command again; only what is not done is redone. Storm
+  watch event products are a record of what was emailed and are not remade: it prints a read-only
+  `storm_watch.py --replay` command for a comparison. Runup, the wave gauge and the pointing log do not
+  read the detections.
+- **Undo**: `python3 redetect_c2.py --restore <STAMP> --dry-run`, then without `--dry-run`: each CSV
+  back as it was (bytes and file time), each added one removed, and what `--downstream` rebuilt put
+  back (dated DEMs and change maps; the weeks with `weekly_frames.py rebuild --restore`). A CSV changed
+  since is a conflict: refused, or with `--force` saved into `restore_<stamp>/` first. A restore that
+  did not finish (e.g. the weekly restore refused while another `weekly_frames.py` holds its lock) is not
+  marked restored: the same command finishes it. The next cron run rebuilds the maps, the whole-archive
+  and 7-day DEMs and the newest dated copy from the restored archive, but not what the cron made
+  meanwhile from the re-detected lines (the dated DEMs and change maps of the days after `--downstream`,
+  a week that went final): the restore lists them, and after that cron run `--downstream <STAMP>` once
+  more (dry run first) rebuilds them from the restored archive (the files it replaces kept in
+  `dems_after_restore/`). Tests: `test_redetect_c2.py` (a fake BASE and a stub detector).
 
 ## 3. Survey-date products (`survey_products.py`)
 
