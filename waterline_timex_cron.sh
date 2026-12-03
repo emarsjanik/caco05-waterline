@@ -401,6 +401,25 @@ if [ -f "$BASE/waterline_station.conf" ]; then
     . "$BASE/waterline_station.conf"
 fi
 : "${WATERLINE_STAGE=}" "${CAMS=c1 c2}" "${OWG_ENABLE=1}" "${DETECTOR_ARGS=}"
+
+# THE C2 SEARCH WINDOW (CACO-05 only: no waterline_station.conf). Near the
+# camera (the right, lower end of the c2 picture) the late-November water's
+# edge lay below the detector's c2 search band and below its crop (row 1024),
+# so the c2 lines stopped there (docs/VALIDATION.md 2.13). detector_c2_window.json
+# keeps the far end as tuned and lowers the band's floor toward the camera,
+# with the crop to 0.70 of the height; the detector reads it with its own
+# --profile-json option (waterline_detector_v5.py itself is not changed). It
+# reaches both detector calls (the half-hourly timex and the extra timex).
+# To stop it without editing anything: touch detector_c2_window.off here;
+# remove that file to use the window again.
+if [ ! -f "$BASE/waterline_station.conf" ] && [ -f "$BASE/detector_c2_window.json" ]; then
+    if [ -e "$BASE/detector_c2_window.off" ]; then
+        log "c2 search window: off ($BASE/detector_c2_window.off), the detector's own c2 band and crop"
+    else
+        DETECTOR_ARGS="${DETECTOR_ARGS:+$DETECTOR_ARGS }--profile-json $BASE/detector_c2_window.json"
+        log "c2 search window: $BASE/detector_c2_window.json (crop to 0.70, band floor lowered near the camera; to stop it: touch $BASE/detector_c2_window.off)"
+    fi
+fi
 : "${CAL_IO_C1=CACO05_c1_20240801_IO.yaml}" "${CAL_EO_C1=CACO05_c1_20251113_EO-CV.yaml}"
 : "${CAL_IO_C2=CACO05_c2_20240801_IO.yaml}" "${CAL_EO_C2=CACO05_c2_20251113_EO-CV.yaml}"
 

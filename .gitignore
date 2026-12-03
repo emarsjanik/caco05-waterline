@@ -46,3 +46,6 @@ owg_models/*.weights.h5
 owg_models/*.onnx
 owg_models/*.h5
 owg_models/*.npy
+
+# The off switch of the c2 search window (waterline_timex_cron.sh, docs/VALIDATION.md 2.13)
+detector_c2_window.off

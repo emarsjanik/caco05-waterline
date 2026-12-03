@@ -46,6 +46,15 @@ CACO-05 has no such file, so there the cron must run exactly as before:
      --extra-timex-backfill takes every day, one call per day, and nothing
      else; any other argument is refused. Without the folder (parts a-g) the
      cron is as before.
+  i. CACO-05's c2 search window (detector_c2_window.json, docs/VALIDATION.md
+     2.13): with the file and no station file, both detector calls (the
+     half-hourly and the extra timex) end with --profile-json and that file,
+     and the log says so; with detector_c2_window.off beside it, neither does
+     and the log says the window is off; with a station file, never (the
+     station's own DETECTOR_ARGS only); the file is the c2 window the cron
+     expects (one camera, c2; crop 0.03-0.70; 25 points, the band below the
+     ceiling everywhere). Parts a-h run without the file, so the cron is as
+     before there.
 
 HOW. The cron is copied into a temporary folder ($BASE, with ImageProducts,
 the GNSS-R file and the extra timex folder there too) and run by bash with a
@@ -1108,6 +1117,57 @@ def test_py38():
         check(f"{f} parses as Python 3.8", ok is True, ok)
 
 
+WINDOW_ARG = " --profile-json /B/detector_c2_window.json"
+
+
+def test_c2_window(d):
+    print("i. CACO-05's c2 search window (detector_c2_window.json): both detector calls, an off switch, "
+          "never with a station file")
+    text = CRON.read_text()
+    win = HERE / "detector_c2_window.json"
+    prof = json.loads(win.read_text())
+    env = prof.get("c2", {}).get("envelope", [])
+    check("detector_c2_window.json: only c2, crop 0.03-0.70 of the full width, 25 points from x 0 to 1, "
+          "ceiling above floor, inside the crop",
+          list(prof) == ["c2"] and sorted(prof["c2"]) == ["crop", "envelope"]
+          and prof["c2"]["crop"] == [0.03, 0.7, 0.0, 1.0] and len(env) == 25
+          and env[0][0] == 0.0 and env[-1][0] == 1.0
+          and all(a[0] < b[0] for a, b in zip(env, env[1:]))
+          and all(0.0 <= lo < hi <= 1.0 for _, lo, hi in env), prof)
+
+    b = make_base(d, "i_window", text)
+    (b / "bin/python3").write_text(DET_STUB)
+    shutil.copy(str(win), str(b / win.name))
+    make_extra(b)
+    r = xt_run(b)
+    dets = r.py("waterline_detector_v5.py")
+    check("with the window file (no station file): the run ends cleanly; both detector calls, the half-hourly "
+          "and the extra timex, end with --profile-json /B/detector_c2_window.json",
+          r.rc == 0 and "=== run end ===" in r.log and dets == [DET_CALL + WINDOW_ARG, XT_CALL + WINDOW_ARG], dets)
+    check("logged once: the window and how to stop it",
+          r.log.count("c2 search window: /B/detector_c2_window.json (crop to 0.70, band floor lowered near the "
+                      "camera; to stop it: touch /B/detector_c2_window.off)") == 1, r.log[:800])
+
+    (b / "detector_c2_window.off").write_text("")
+    r = xt_run(b)
+    dets = r.py("waterline_detector_v5.py")
+    check("with detector_c2_window.off: no --profile-json on any detector call; the log says the window is off",
+          r.rc == 0 and dets and dets[0] == DET_CALL and not any("detector_c2_window" in c for c in r.calls)
+          and "c2 search window: off (/B/detector_c2_window.off), the detector's own c2 band and crop" in r.log,
+          (dets, r.log[:800]))
+
+    s = make_base(d, "i_station", text, caco05_cal=False, station_cal=STATION_CAL)
+    shutil.copy(str(win), str(s / win.name))
+    (s / "waterline_station.conf").write_text(station_conf(s))
+    r = run_cron(s)
+    dets = r.py("waterline_detector_v5.py")
+    check("with a station file: the station's own DETECTOR_ARGS only, never CACO-05's window, nothing logged "
+          "about it",
+          r.rc == 0 and len(dets) == 1
+          and dets[0].endswith("--no-bias-correction --profile-json /B/station_calibration/detector_profile.json")
+          and not any("detector_c2_window" in c for c in r.calls) and "c2 search window" not in r.log, dets)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[1])
     ap.add_argument("--keep", default=None, help="keep the run folders, in a new folder inside this one")
@@ -1128,6 +1188,7 @@ def main():
         test_fresh_base(d)
         test_weekly_step(d)
         test_extra_timex(d)
+        test_c2_window(d)
         test_py38()
     finally:
         if not args.keep:
