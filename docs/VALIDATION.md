@@ -1129,6 +1129,74 @@ run). Cron passes none.
 - **The extra snap** stays in `extra_timex/YYYY-MM-DD/` and is not copied into `archive/images_snap`
   (`ARCHIVE_PRODUCTS` covers ImageProducts only).
 
+### 2.13 The c2 search window near the camera (`detector_c2_window.json`, `--profile-json`; the detector is not changed)
+
+**What was wrong.** On the weekly c2 map of 23-29 Nov 2026 every waterline started at the left
+edge of the picture and stopped, one after another, before the right; one reached it. In the c2
+view column 0 (left) is the FAR end of the beach and the right the NEAR end (on the 11 Sep
+hand-traced timex the tide moves the line 31 px at column 0 and 157 px at column 2447). The
+diagnostics (`diagnostics/c2_nearfield/run.sh`, run on CACO-05 on 2 Dec 2026) found:
+- every partial c2 line that week (14 of 26 detections) was ended by the detector itself
+  (Has_Signal), not by extract, consistency or the map;
+- in those frames the column edge strength near the camera was 1-2% of the frame's strongest,
+  under the 5% floor, so the partial-line rule (`clear_runs`, waterline_detector_v5.py:1756) kept
+  the clear run from column 0 and cut the rest;
+- the overlays of 28 Nov 15:00 and 16:00 (+0.32 and +0.86 m) showed why: near the camera the
+  water's edge (the landward edge of the bright swash band) lay at about rows 1100-1200, below the
+  c2 band's floor (row 1000 at the right edge) and below the c2 crop itself (rows 61-1024), so the
+  detector could not see it. (The strong edge "above the band" that the probe found with the band
+  fully open was the horizon.) The band and crop are the 24 Jul 2026 summer ones (:928-953).
+
+**The change.** `detector_c2_window.json`, read by the detector's own `--profile-json` option, which
+`waterline_timex_cron.sh` passes on CACO-05 only (no `waterline_station.conf`), to both detector
+calls (the half-hourly and the extra timex):
+- the c2 crop goes from 0.03-0.50 to 0.03-0.70 of the height (rows 61-1433);
+- the band's ceiling stays where it was in full-image rows, and so does its floor up to 30% of the
+  width (the far end, where the lines were good);
+- from there the floor is lowered toward the camera: 35%, 65% and 100% of 380 px at 60%, 80% and
+  100% of the width (row 1380 at the right edge, 715 at mid-width);
+- made from the detector's own c2 profile by `diagnostics/c2_nearfield/make_profiles.py`
+  ("lower"), so it is the window the test below used, number for number.
+
+`waterline_detector_v5.py` and the pinned modules are not changed. The timex bias correction is
+applied as before.
+
+**The test** (`diagnostics/c2_nearfield/window_test.sh`, CACO-05, 2 Dec 2026): the station's
+detector on the week's 104 daylight c2 timex (UTC 12-22) and on the 14 frames of 11 Sep 2026 with
+hand-traced lines, as production (`base`) and with two lower windows (`low`: crop 0.62, floor up to
+240 px lower; `lower`: this file):
+
+| | base | low | lower |
+|---|---|---|---|
+| frames kept (whole + partial), 105 daylight frames incl. 11 Sep | 38 | 41 | 45 |
+| lines reaching 90% of the width | 18 | 28 | 33 |
+| Has_Signal in the nearest tenth of the width (kept lines) | 31% | 44% | 52% |
+| 11 Sep: coverage of the traced columns | 79.3% | 77.8% | 77.7% |
+| 11 Sep: median / 90th-pct row error, whole width (px) | 7.1 / 19.3 | 6.5 / 18.4 | 6.6 / 18.9 |
+| 11 Sep: median / 90th-pct row error, nearest 30% (px) | 12.9 / 28.7 | 10.1 / 27.5 | 10.9 / 29.8 |
+
+The overlays (checked by eye) of two frames it gained (24 Nov 12:30 and 23 Nov 20:00, both thrown
+out by `base`) show the new lines on the water's edge to the near end. The one frame it "lost"
+(29 Nov 13:00: `base` 2394 columns, `lower` 879) was a `base` line running flat across open water
+past about a third of the width (production's extract had already trimmed it to column 1757), so
+the shorter line is the right one. On 23 Nov 20:00 the line lies inside even the old band: the
+taller band also raises each column's prominence (its peak against the band's median, which now
+holds more plain sand), so some frames pass the signal test that did not before.
+
+**What it does not fix.**
+- Low contrast: 59 of the week's 91 daylight frames were discarded as "too little signal" across the
+  whole picture (fog, rain or glare), nearly the same with any window.
+- Weak edges at low tide on clear days: on 28 Nov 12:30-14:30 and 29 Nov 13:00 the line stays cut at
+  about column 870 with every window, and the solver then runs flat across open water (flagged
+  no-signal, or trimmed by extract as implausibly straight).
+- Lines detected before the change stay as they were, unless those days are detected again.
+
+**Check after the change:** the weekly c2 map and the `c2 search window:` line in
+`logs/timex_cron.log`; the consistency step's dropped-line counts for c2 against the weeks before
+(a wrong near-field line would sit far from the other lines of its level). **To stop it:**
+`touch detector_c2_window.off` in the waterline folder (logged as off); remove that file to use the
+window again. Tests: `test_station_overlay.py` part i.
+
 ## 3. Survey-date products (`survey_products.py`)
 
 One command per survey date builds the waterlines, a filtered copy, a DEM (+ GeoTIFFs), maps
