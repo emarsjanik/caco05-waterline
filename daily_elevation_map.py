@@ -702,11 +702,7 @@ def main():
         f"{elevations.min():+.2f} to {elevations.max():+.2f} m NAVD88 "
         f"({elev_short})\n"
         f"background: {bg_day} {bg_capture[11:16]} UTC   |   "
-        + ("shaded bands = 16-84% spread of the 3+ same-elevation lines that agree "
-           "(repeatability, not morphology)"
-           if len(dates_used) == 1 else
-           f"shaded bands = 16-84% spread of the 3+ lines that agree, per elevation, over "
-           f"{len(dates_used)} days (repeatability + real shoreline movement)"),
+        + band_note(filled_bins, len(dates_used)),
         fontsize=12)        # ~12 px tall when the email shrinks the map to 1400 px
 
     scalar_map = matplotlib.cm.ScalarMappable(cmap=colormap, norm=norm)
@@ -765,6 +761,17 @@ def main():
         print("whose captures span both a rising and a falling tide.")
 
 
+def band_note(filled_bins, n_days):
+    """The title's second part about the shaded bands: what they are, or that there are none."""
+    if filled_bins == 0:
+        return "no shaded bands: no elevation had 3 or more lines that agree"
+    if n_days == 1:
+        return ("shaded bands = 16-84% spread of the 3+ same-elevation lines that agree "
+                "(repeatability, not morphology)")
+    return (f"shaded bands = 16-84% spread of the 3+ lines that agree, per elevation, over "
+            f"{n_days} days (repeatability + real shoreline movement)")
+
+
 def band_self_test():
     """
     python3 daily_elevation_map.py --self-test
@@ -781,7 +788,9 @@ def band_self_test():
          most 2 px per column, so it is at 80% of its height no sooner
          than 0.8 x 240 / 4 = 48 columns from its ends -- no wall;
       5. three columns where only two of eight lines reach: bridged, no
-         notch.
+         notch;
+      6. the title: with no band drawn it says "no shaded bands", never
+         "shaded bands = ..." (the weekly c2 map of 23-29 Nov 2026 did).
     Returns 0 if all pass, 1 otherwise.
     """
     rng = np.random.default_rng(1)
@@ -836,6 +845,11 @@ def band_self_test():
           f"narrowest {dip:.0%} of its usual height")
     if not ok[300:303].all() or dip < 0.6:
         fails.append("5: notch where two of eight lines remain")
+
+    # 6. the title: no band drawn -> it says so, never "shaded bands = ..."
+    if not (band_note(0, 7).startswith("no shaded bands") and band_note(0, 1).startswith("no shaded bands")
+            and band_note(3, 1).startswith("shaded bands = ") and "over 7 days" in band_note(3, 7)):
+        fails.append("6: the title's band note")
     print("SELF-TEST " + ("PASSED" if not fails else "FAILED: " + "; ".join(fails)))
     return 0 if not fails else 1
 
