@@ -49,3 +49,5 @@ owg_models/*.npy
 
 # The off switch of the c2 search window (waterline_timex_cron.sh, docs/VALIDATION.md 2.13)
 detector_c2_window.off
+# The off switch of the level-run filter (waterline_timex_cron.sh, docs/VALIDATION.md 2.14)
+level_run_filter.off

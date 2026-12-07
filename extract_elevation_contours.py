@@ -85,6 +85,7 @@ does not parse stops the script with an ERROR.
 
 import argparse
 import csv
+import json
 import re
 import sys
 from pathlib import Path
@@ -738,6 +739,146 @@ def straightness_mask(rows, window, min_residual):
     return keep
 
 
+# The level-run filter (--level-runs FILE). Its settings and their limits;
+# docs/VALIDATION.md 2.14.
+LEVEL_RUN_KEYS = {"cameras", "window", "max_slope", "min_run", "tolerance"}
+
+
+def load_level_runs(path):
+    """
+    Reads and checks a --level-runs settings file (JSON):
+        {"cameras": ["c2"], "window": 151, "max_slope": 0.08, "min_run": 150, "tolerance": 3.0}
+    cameras    the cameras it applies to (c1, c2)
+    window     columns in each local slope fit (odd, 21-801)
+    max_slope  a fit flatter than this, in pixel rows per column, is "level" (0 < max_slope < 1)
+    min_run    level fits in a row, in columns, before a stretch is dropped (>= 20)
+    tolerance  pixel rows: how far a dropped stretch reaches out along its level line (0-20)
+    Raises ValueError with the reason.
+    """
+    with open(path) as fh:
+        try:
+            cfg = json.load(fh)
+        except ValueError as exc:
+            raise ValueError(f"not JSON ({exc})")
+    if not isinstance(cfg, dict) or set(cfg) != LEVEL_RUN_KEYS:
+        raise ValueError(f"needs exactly the keys {sorted(LEVEL_RUN_KEYS)}")
+    cams = cfg["cameras"]
+    if (not isinstance(cams, list) or not cams or any(c not in ("c1", "c2") for c in cams)
+            or len(set(cams)) != len(cams)):
+        raise ValueError(f"cameras {cams!r}: a list of c1 and/or c2")
+
+    def number(key, lo, hi, integer=False):
+        v = cfg[key]
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or (integer and not isinstance(v, int)):
+            raise ValueError(f"{key} {v!r}: not {'a whole number' if integer else 'a number'}")
+        if not lo <= v <= hi:
+            raise ValueError(f"{key} {v}: must be {lo}-{hi}")
+        return v
+
+    window = number("window", 21, 801, integer=True)
+    if window % 2 == 0:
+        raise ValueError(f"window {window}: must be odd")
+    max_slope = float(number("max_slope", 0.0, 1.0))
+    if max_slope <= 0.0 or max_slope >= 1.0:
+        raise ValueError(f"max_slope {max_slope}: must be above 0 and below 1")
+    return {"cameras": list(cams), "window": window, "max_slope": max_slope,
+            "min_run": number("min_run", 20, 100000, integer=True),
+            "tolerance": float(number("tolerance", 0.0, 20.0))}
+
+
+def level_run_mask(columns, rows, window, max_slope, min_run, tolerance):
+    """
+    Flags the LEVEL RUNS of a detected line: long stretches that run nearly
+    level across the picture. Returns (keep, runs): keep is True for the
+    columns to KEEP; runs lists (first_column, last_column, mean_row) of
+    each dropped stretch.
+
+    Where the solver loses the water's edge it runs on flat (the smoothness
+    penalty with nothing to follow), and those stretches can still pass the
+    Has_Signal test (some energy is found somewhere in the band) and the
+    straightness test (sub-pixel refinement leaves a little wiggle). On c2
+    they show as horizontal pieces over open water and as level tails at
+    the near (right) end of otherwise good lines. The shoreline itself
+    slopes across the c2 picture: 0.25-0.33 rows per column (median of each
+    of the 54 hand-traced c2 lines in ground_truth/), and their longest
+    stretch whose 151-column fits are flatter than 0.08 is 95 columns (with
+    the tracing tool's padded, constant ends left out). So a stretch is
+    dropped only when at least `min_run` columns in a row have a local fit
+    (over `window` columns, centred) flatter than `max_slope`, and the
+    whole stretch fits a line flatter than `max_slope`. It is then widened
+    along that line, column by column, while the row stays within
+    `tolerance` of it, which takes in the half-window at each side (and
+    the line's end, when the stretch reaches it) but stops where the real
+    line slopes away.
+
+    Judged on the full row series, every column the detector wrote, as
+    the straightness test is. The columns need not be one apart (the
+    window and the run are counted in columns, at their median spacing),
+    but they must rise strictly and every row must be a number, as the
+    detector writes them: otherwise nothing is dropped.
+    """
+    columns = np.asarray(columns, dtype=float)
+    rows = np.asarray(rows, dtype=float)
+    n = len(rows)
+    keep = np.ones(n, dtype=bool)
+    if (n < 5 or max_slope <= 0 or len(columns) != n or not np.isfinite(rows).all()
+            or not np.isfinite(columns).all() or not (np.diff(columns) > 0).all()):
+        return keep, []
+    step = float(np.median(np.diff(columns))) if n > 1 else 1.0
+    if not step > 0:
+        return keep, []
+    w = max(5, int(round(window / step)))
+    if w % 2 == 0:
+        w += 1
+    if n < w:
+        return keep, []
+    half = w // 2
+    x = np.arange(w, dtype=float) - half
+    # local slope (rows per column) at each centre: one correlation, no loop
+    slope = np.correlate(rows, x / (x ** 2).sum(), mode="valid") / step
+    level = np.zeros(n, dtype=bool)
+    level[half:n - half] = np.abs(slope) < max_slope
+    # the half-window at each end is never a centre: it takes the nearest
+    # centre's verdict, and a stretch is then trimmed to the columns within
+    # the tolerance of its line (below), so a real end sloping away is kept
+    level[:half] = level[half]
+    level[n - half:] = level[n - half - 1]
+
+    runs = []
+    need = max(1, int(round(min_run / step)))
+    i = 0
+    while i < n:
+        if not level[i]:
+            i += 1
+            continue
+        j = i
+        while j < n and level[j]:
+            j += 1
+        if j - i >= need:
+            fit = np.polyfit(columns[i:j], rows[i:j], 1)
+            if abs(fit[0]) < max_slope:
+                line = np.polyval(fit, columns)
+                near = np.abs(rows - line) <= tolerance
+                a, b = i, j
+                # its ends held to the tolerance (an inherited half-window, or
+                # the edge of the run, can hold columns of the real line) ...
+                while a < b and not near[a]:
+                    a += 1
+                while b > a and not near[b - 1]:
+                    b -= 1
+                if b > a:
+                    # ... then widened along the line while the rows stay near it
+                    while a > 0 and near[a - 1]:
+                        a -= 1
+                    while b < n and near[b]:
+                        b += 1
+                    keep[a:b] = False
+                    runs.append((int(columns[a]), int(columns[b - 1]), float(rows[a:b].mean())))
+                    j = max(j, b)
+        i = j
+    return keep, runs
+
+
 def local_coverage_mask(has_signal, window, min_fraction):
     """
     Marks columns that sit in a NEIGHBOURHOOD with adequate signal,
@@ -924,6 +1065,14 @@ def main():
                              "of waterline, not the scattered survivors --min-coverage keeps out; "
                              "every other frame is judged by --min-coverage exactly as before. Set "
                              "0 to disable.")
+    parser.add_argument("--level-runs", default=None, metavar="FILE",
+                        help="Drop the LEVEL RUNS of the lines of the cameras FILE names: long stretches "
+                             "running nearly level across the picture, where the detector lost the "
+                             "water's edge and ran on flat (level_run_mask). FILE is JSON: "
+                             '{"cameras": ["c2"], "window": 151, "max_slope": 0.08, "min_run": 150, '
+                             '"tolerance": 3.0}. The rest of the line is kept, and the frame is then held '
+                             "to --min-coverage as always. Off by default (the cron gives it on CACO-05 "
+                             "when level_run_filter.json is there). Not applied with --include-no-signal.")
     parser.add_argument("--include-no-signal", action="store_true",
                         help="Keep columns the detector flagged Has_Signal=0. By default they "
                              "are DROPPED: the detector found no usable energy there, so the "
@@ -1019,6 +1168,16 @@ def main():
         timing = timex_timing.timing_mode(args.timing_mode)
     except ValueError as e:
         parser.error(str(e))
+    level_cfg = None
+    if args.level_runs:
+        try:
+            level_cfg = load_level_runs(args.level_runs)
+        except (OSError, ValueError) as exc:
+            print(f"ERROR: --level-runs {args.level_runs}: {exc}")
+            sys.exit(1)
+        if args.include_no_signal:
+            print(f"NOTE: --level-runs {args.level_runs} is not applied with --include-no-signal "
+                  f"(nothing is filtered then)")
     if args.setup_model == "stockdon" and (args.setup_coef is None or not args.waves
                                            or not args.setup_slope_dem):
         print("ERROR: --setup-model stockdon needs --setup-coef (the C of the frames the DEM cannot "
@@ -1121,6 +1280,8 @@ def main():
     skipped_mostly_straight = 0
     skipped_staircase = 0
     cliff_trimmed = 0
+    level_trimmed = 0
+    level_frames = 0
 
     for path in shoreline_files:
         epoch = extract_epoch_from_filename(path.name)
@@ -1197,6 +1358,18 @@ def main():
                     skipped_mostly_straight += 1
                     continue
                 keep = keep & straight_ok
+
+            # Level runs (--level-runs): judged, like straightness, on the
+            # full row series, and folded into `keep` before the subset.
+            if level_cfg is not None and camera in level_cfg["cameras"]:
+                level_ok, _runs = level_run_mask(columns, rows_full_for_straightness, level_cfg["window"],
+                                                 level_cfg["max_slope"], level_cfg["min_run"],
+                                                 level_cfg["tolerance"])
+                n_level = int((keep & ~level_ok).sum())
+                if n_level:
+                    level_trimmed += n_level
+                    level_frames += 1
+                keep = keep & level_ok
 
             columns, rows, sharpness = columns[keep], rows[keep], sharpness[keep]
             col_has_signal = col_has_signal[keep]
@@ -1479,6 +1652,11 @@ def main():
             if skipped_mostly_straight:
                 print(f"Skipped (mostly straight) : {skipped_mostly_straight} frame(s) -- over "
                       f"{100*args.max_straight_fraction:.0f}% of columns straight")
+        if level_cfg is not None:
+            print(f"Trimmed (level runs)     : {level_trimmed} column(s) in {level_frames} frame(s) of "
+                  f"{'/'.join(level_cfg['cameras'])} -- {level_cfg['min_run']}+ columns flatter than "
+                  f"{level_cfg['max_slope']:g} rows per column ({level_cfg['window']}-column fits; "
+                  f"--level-runs {args.level_runs}), where the line ran on flat")
         if skipped_staircase or cliff_trimmed:
             print(f"Staircase lines          : {skipped_staircase} frame(s) skipped, {cliff_trimmed} "
                   f"column(s) trimmed -- jumps over {args.cliff_px:g} px within "

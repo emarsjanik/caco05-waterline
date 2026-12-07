@@ -1168,6 +1168,52 @@ def test_c2_window(d):
           and not any("detector_c2_window" in c for c in r.calls) and "c2 search window" not in r.log, dets)
 
 
+LEVEL_ARG = "--level-runs /B/level_run_filter.json"
+LEVEL_JSON = '{"cameras": ["c2"], "window": 151, "max_slope": 0.08, "min_run": 150, "tolerance": 3.0}\n'
+
+
+def test_level_runs(d):
+    print("j. CACO-05's level-run filter (level_run_filter.json): both contour runs, an off switch, "
+          "never with a station file")
+    text = CRON.read_text()
+    lines = [ln for ln in text.splitlines() if '--processed-dir "$ARCHIVE_CSV"' in ln]
+    check("both extract_elevation_contours.py calls of the cron (the station's and the model-only DEM "
+          "series) carry $level_arg",
+          len(lines) == 2 and all(ln.rstrip(" \\").endswith("$qc_arg $level_arg") for ln in lines), lines)
+
+    b = make_base(d, "j_level", text)
+    (b / "level_run_filter.json").write_text(LEVEL_JSON)
+    r = run_cron(b)
+    ext = r.py("extract_elevation_contours.py")
+    check("with the settings file (no station file): the run ends cleanly; the contour run carries "
+          "--level-runs /B/level_run_filter.json",
+          r.rc == 0 and "=== run end ===" in r.log and len(ext) == 1
+          and f" {LEVEL_ARG} --timing-mode " in ext[0], (ext, r.log[-500:]))
+    check("logged once: the file and how to stop it",
+          r.log.count("level-run filter: /B/level_run_filter.json (long level stretches dropped from the "
+                      "lines; to stop it: touch /B/level_run_filter.off)") == 1, r.log[:800])
+
+    b = make_base(d, "j_off", text)
+    (b / "level_run_filter.json").write_text(LEVEL_JSON)
+    (b / "level_run_filter.off").write_text("")
+    r = run_cron(b)
+    ext = r.py("extract_elevation_contours.py")
+    check("with level_run_filter.off: no --level-runs; the log says the filter is off",
+          r.rc == 0 and len(ext) == 1 and "--level-runs" not in ext[0]
+          and not any("level_run_filter" in c for c in r.calls)
+          and "level-run filter: off (/B/level_run_filter.off), the lines as the detector drew them" in r.log,
+          (ext, r.log[:800]))
+
+    s = make_base(d, "j_station", text, caco05_cal=False, station_cal=STATION_CAL)
+    (s / "level_run_filter.json").write_text(LEVEL_JSON)
+    (s / "waterline_station.conf").write_text(station_conf(s))
+    r = run_cron(s)
+    ext = r.py("extract_elevation_contours.py")
+    check("with a station file: never CACO-05's level-run filter, nothing logged about it",
+          r.rc == 0 and len(ext) == 1 and "--level-runs" not in ext[0]
+          and not any("level_run_filter" in c for c in r.calls) and "level-run filter" not in r.log, ext)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[1])
     ap.add_argument("--keep", default=None, help="keep the run folders, in a new folder inside this one")
@@ -1189,6 +1235,7 @@ def main():
         test_weekly_step(d)
         test_extra_timex(d)
         test_c2_window(d)
+        test_level_runs(d)
         test_py38()
     finally:
         if not args.keep:
