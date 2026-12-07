@@ -11,9 +11,10 @@ Writes OUT_DIR/frames.csv and OUT_DIR/overlays/*.jpg:
   red    what the filter drops
   green  what is kept
   grey   columns already left out today (no signal, sparse, straight)
-Then the 11 Sep 2026 check: the hand-traced c2 lines themselves (their padded,
-constant ends left out) must lose nothing, and on the station's own detections
-of those frames, the columns dropped should be the ones far from the traced line.
+Then the hand-traced check: the 54 hand-traced c2 lines of ground_truth/ (May-Sep
+2026; their padded, constant ends left out) must lose nothing, and on the
+station's own detections of the 11 Sep 2026 timex frames, the columns dropped
+should be the ones far from the traced line.
 """
 import csv
 import glob
@@ -113,7 +114,7 @@ def main():
     print(f"pictures: {n_pic} in {od} (red dropped, green kept, grey already left out today)")
 
     print()
-    print("11 Sep 2026 (hand-traced):")
+    print("The hand-traced lines (ground_truth/):")
     gt = sorted(glob.glob(os.path.join(B, "ground_truth", "*.c2.*.csv")))
     lost_gt = 0
     for g in gt:
@@ -144,7 +145,7 @@ def main():
         errs_d += list(err[before & ~ok])
         errs_k += list(err[before & ok])
     med = lambda v: f"{np.nanmedian(v):.1f} px" if len(v) else "-"  # noqa: E731
-    print(f"  the station's detections of {n_det} of those frames: {len(errs_d)} column(s) dropped "
+    print(f"  the station's detections of {n_det} hand-traced 11 Sep timex frames: {len(errs_d)} column(s) dropped "
           f"(median error {med(errs_d)}), {len(errs_k)} kept (median error {med(errs_k)})")
 
 

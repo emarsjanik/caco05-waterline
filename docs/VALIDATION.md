@@ -1291,9 +1291,12 @@ sub-pixel wiggle passes both.
 across the c2 picture: 0.25-0.33 rows per column (the median of each of the 54 hand-traced c2 lines in
 `ground_truth/`). A stretch is dropped when at least `min_run` columns in a row have a local fit (over
 `window` columns, centred) flatter than `max_slope`, and the whole stretch fits a line flatter than
-`max_slope`; it is then widened along that line while the row stays within `tolerance` of it, which
-takes in the half-window at each side and the line's end, but stops where the real line slopes away
-(on a made-up line with a level tail from column 1900: dropped from 1891). Judged on every column the
+`max_slope`; its ends are first held to the columns within `tolerance` of that line (so a real end
+sloping away inside the last half-window is kept), then it is widened along the line while the row
+stays within `tolerance` of it, which takes in the half-window at each side and the line's end, but
+stops where the real line slopes away (on a made-up line with a level tail from column 1900: dropped
+from 1891). Columns out of order, a column twice or a row that is not a number (never in the
+detector's CSVs) leave the line untouched. Judged on every column the
 detector wrote (as the straightness test is), folded into the kept columns before anything else is
 judged; the rest of the line is kept, and the frame is then held to `--min-coverage` as always. The
 log has one `Trimmed (level runs)` line.
@@ -1313,7 +1316,9 @@ every run, so from the first run with the file the maps, the ground file and the
 and final weekly frames made before keep theirs. The detections in `archive/processed_timex` are not
 changed, and `survey_products.py` (the survey dates, the blind date among them) does not use it.
 **To stop it:** `touch level_run_filter.off` in the waterline folder (logged as off); remove that file
-to use it again. Without `level_run_filter.json` the cron and extract are as before (to the byte:
+to use it again. A settings file extract cannot read stops the contour step loudly (`ERROR: contour
+extraction failed`, the maps not regenerated) until it is fixed or switched off; `test_level_runs.py`
+checks that the installed file loads. With `--include-no-signal` it is not applied (a NOTE says so). Without `level_run_filter.json` the cron and extract are as before (to the byte:
 `test_level_runs.py`, `test_station_overlay.py` part a).
 
 **The test before production** (`diagnostics/c2_nearfield/level_runs_test.sh`, read-only, on CACO-05):
@@ -1322,8 +1327,9 @@ today), as it is and with the candidate settings, then the consistency filter an
 range for both; per line, what the filter drops (`frames.csv`) and pictures of the lines it cuts most
 (red dropped, green kept, grey already left out); the hand-traced lines (must lose nothing); and on
 the station's own detections of the 11 Sep frames, the row error of the columns it drops against
-those it keeps. Everything goes to `/tmp/c2level` and `/tmp/c2level_results.tgz`; it refuses a range
-at or next to 2024-10-23.
+those it keeps. Everything goes to `/tmp/c2level` (last run's results removed first) and
+`/tmp/c2level_results.tgz`; a run that stops packs nothing and exits 1. It refuses a range holding any of
+22-24 Oct 2024 (the blind date and the days either side).
 
     cd /mnt/I2Rgus_Data/waterline && nohup bash diagnostics/c2_nearfield/level_runs_test.sh > /tmp/c2level_run.log 2>&1 &
 
@@ -1331,8 +1337,12 @@ Results: not yet run (filled in after the run on CACO-05).
 
 Tests: `test_level_runs.py` (the settings file and its refusals; synthetic lines: a sloping line, a
 level tail, a level piece over open water, a short level stretch, a detector `--step`; the hand-traced
-lines; extract end to end, with and without the option, against main's extractor byte for byte) and
-`test_station_overlay.py` part j (both contour runs, the off switch, never with a station file).
+lines; extract end to end, with and without the option, against main's extractor byte for byte, the
+trimmed count exact) and
+`test_station_overlay.py` part j (both contour runs, the off switch, never with a station file). An
+independent review on a copy of the station found no serious bug; its findings (the end's half-window
+held to the tolerance, the trimmed count, the test script's stops and date checks) are fixed, each
+with a test.
 
 ## 3. Survey-date products (`survey_products.py`)
 

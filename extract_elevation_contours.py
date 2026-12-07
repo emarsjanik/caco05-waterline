@@ -763,8 +763,8 @@ def load_level_runs(path):
     if not isinstance(cfg, dict) or set(cfg) != LEVEL_RUN_KEYS:
         raise ValueError(f"needs exactly the keys {sorted(LEVEL_RUN_KEYS)}")
     cams = cfg["cameras"]
-    if (not isinstance(cams, list) or not cams or len(set(cams)) != len(cams)
-            or any(c not in ("c1", "c2") for c in cams)):
+    if (not isinstance(cams, list) or not cams or any(c not in ("c1", "c2") for c in cams)
+            or len(set(cams)) != len(cams)):
         raise ValueError(f"cameras {cams!r}: a list of c1 and/or c2")
 
     def number(key, lo, hi, integer=False):
@@ -812,14 +812,17 @@ def level_run_mask(columns, rows, window, max_slope, min_run, tolerance):
     line slopes away.
 
     Judged on the full row series, every column the detector wrote, as
-    the straightness test is. The columns need not be one apart: the
-    window and the run are counted in columns.
+    the straightness test is. The columns need not be one apart (the
+    window and the run are counted in columns, at their median spacing),
+    but they must rise strictly and every row must be a number, as the
+    detector writes them: otherwise nothing is dropped.
     """
     columns = np.asarray(columns, dtype=float)
     rows = np.asarray(rows, dtype=float)
     n = len(rows)
     keep = np.ones(n, dtype=bool)
-    if n < 5 or max_slope <= 0:
+    if (n < 5 or max_slope <= 0 or len(columns) != n or not np.isfinite(rows).all()
+            or not np.isfinite(columns).all() or not (np.diff(columns) > 0).all()):
         return keep, []
     step = float(np.median(np.diff(columns))) if n > 1 else 1.0
     if not step > 0:
@@ -836,7 +839,8 @@ def level_run_mask(columns, rows, window, max_slope, min_run, tolerance):
     level = np.zeros(n, dtype=bool)
     level[half:n - half] = np.abs(slope) < max_slope
     # the half-window at each end is never a centre: it takes the nearest
-    # centre's verdict (and is then held to the tolerance below)
+    # centre's verdict, and a stretch is then trimmed to the columns within
+    # the tolerance of its line (below), so a real end sloping away is kept
     level[:half] = level[half]
     level[n - half:] = level[n - half - 1]
 
@@ -856,13 +860,21 @@ def level_run_mask(columns, rows, window, max_slope, min_run, tolerance):
                 line = np.polyval(fit, columns)
                 near = np.abs(rows - line) <= tolerance
                 a, b = i, j
-                while a > 0 and near[a - 1]:
-                    a -= 1
-                while b < n and near[b]:
-                    b += 1
-                keep[a:b] = False
-                runs.append((int(columns[a]), int(columns[b - 1]), float(rows[a:b].mean())))
-                j = max(j, b)
+                # its ends held to the tolerance (an inherited half-window, or
+                # the edge of the run, can hold columns of the real line) ...
+                while a < b and not near[a]:
+                    a += 1
+                while b > a and not near[b - 1]:
+                    b -= 1
+                if b > a:
+                    # ... then widened along the line while the rows stay near it
+                    while a > 0 and near[a - 1]:
+                        a -= 1
+                    while b < n and near[b]:
+                        b += 1
+                    keep[a:b] = False
+                    runs.append((int(columns[a]), int(columns[b - 1]), float(rows[a:b].mean())))
+                    j = max(j, b)
         i = j
     return keep, runs
 
@@ -1163,6 +1175,9 @@ def main():
         except (OSError, ValueError) as exc:
             print(f"ERROR: --level-runs {args.level_runs}: {exc}")
             sys.exit(1)
+        if args.include_no_signal:
+            print(f"NOTE: --level-runs {args.level_runs} is not applied with --include-no-signal "
+                  f"(nothing is filtered then)")
     if args.setup_model == "stockdon" and (args.setup_coef is None or not args.waves
                                            or not args.setup_slope_dem):
         print("ERROR: --setup-model stockdon needs --setup-coef (the C of the frames the DEM cannot "

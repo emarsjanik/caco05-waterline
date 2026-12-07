@@ -90,6 +90,7 @@ def test_load():
         ("a text number", dict(good, tolerance="3"), "not a number"),
         ("a negative tolerance", dict(good, tolerance=-1), "must be 0.0-20.0"),
         ("a list, not an object", [good], "needs exactly the keys"),
+        ("a camera that is a list", dict(good, cameras=[["c2"]]), "a list of c1 and/or c2"),
     ]
     with tempfile.TemporaryDirectory() as d:
         for name, obj, why in bad:
@@ -151,6 +152,25 @@ def test_mask():
     keep, runs = mask(np.arange(100), np.full(100, 300.0), cfg)
     check("a line shorter than the window: nothing dropped", keep.all() and runs == [], runs)
 
+    # the review's case: a level piece 1700-2399, then the real line sloping
+    # away in the last 48 columns (inside the inherited half-window)
+    end = good.copy()
+    end[1700:2400] = good[1700] + rng.normal(0, 0.2, 700)
+    end[2400:] = end[2399] + 0.3 * (c[2400:] - 2399)
+    keep, runs = mask(c, end, cfg)
+    off = np.abs(end - end[1700:2400].mean()) > 2 * cfg["tolerance"]
+    check("a level piece reaching into the end's half-window, then the line sloping away: the piece dropped, "
+          "the end's columns over twice the tolerance off the level line kept (all 48 were dropped before)",
+          len(runs) == 1 and keep[off & (c >= 2400)].all() and int(keep[2400:].sum()) >= 30
+          and not keep[1700:2400].any(), (runs, int(keep[2400:].sum())))
+
+    bad_cols = [("columns not in order", c[::-1].copy(), tail), ("a column twice", np.repeat(c[:1224], 2), tail),
+                ("a row that is not a number", c, np.where(c == 2000, np.nan, tail))]
+    for what, cc, rr in bad_cols:
+        keep, runs = mask(cc, rr, cfg)
+        check(f"{what}: nothing dropped (the detector writes every column in order)", keep.all() and runs == [],
+              runs)
+
 
 def unpadded(rows):
     """The hand-traced line without its constant ends (collect_ground_truth.py pads with np.interp)."""
@@ -191,10 +211,11 @@ def name(ep, cam):
     return f"{ep}.{t:%a.%b.%d_%H_%M_%S}.GMT.{t:%Y}.CACO05.{cam}.timex.csv"
 
 
-def write_frame(folder, ep, cam, rows):
+def write_frame(folder, ep, cam, rows, sig=None):
+    sig = np.ones(len(rows), int) if sig is None else sig
     out = ["Column,Row,Confidence,Row_Precise,Peak_Sharpness,Has_Signal"]
-    for c, r in enumerate(rows):
-        out.append(f"{c},{int(r)},0.95,{r:.3f},0.5,1")
+    for c, (r, s) in enumerate(zip(rows, sig)):
+        out.append(f"{c},{int(r)},0.95,{r:.3f},0.5,{s}")
     (folder / name(ep, cam)).write_text("\n".join(out) + "\n")
 
 
@@ -217,18 +238,20 @@ def test_extract():
     print("extract_elevation_contours.py --level-runs")
     rng = np.random.default_rng(11)
     c = np.arange(2448)
-    t0 = 1796040000       # 2026-12-01 13:20 UTC
+    t0 = 1796040000       # 2026-11-30 12:00 UTC
     with tempfile.TemporaryDirectory() as d:
         d = Path(d)
         (d / "processed").mkdir()
         good = 160 + 0.3 * c + rng.normal(0, 0.4, c.size)
         tail = good.copy()
         tail[1900:] = good[1900] + rng.normal(0, 0.2, c.size - 1900)
+        sig_tail = np.ones(c.size, int)
+        sig_tail[2300:] = 0          # the end of the tail already flagged no-signal: not counted again
         mostly = good.copy()
         mostly[1000:] = good[1000] + rng.normal(0, 0.2, c.size - 1000)
         frames = {t0: ("c2", good), t0 + 1800: ("c2", tail), t0 + 3600: ("c2", mostly), t0 + 5400: ("c1", tail)}
         for ep, (cam, rows) in frames.items():
-            write_frame(d / "processed", ep, cam, rows)
+            write_frame(d / "processed", ep, cam, rows, sig_tail if ep == t0 + 1800 else None)
         tide = ["time,level"] + [f"{datetime.fromtimestamp(t0 - 3600 + k * 600, tz=timezone.utc):%Y-%m-%d %H:%M:%S},"
                                  f"{0.2 + 0.01 * k:.4f}" for k in range(30)]
         (d / "tide.csv").write_text("\n".join(tide) + "\n")
@@ -236,8 +259,19 @@ def test_extract():
 
         rc, per, log, body = run_extract(HERE / "extract_elevation_contours.py", d)
         ids = {str(ep): ep for ep in frames}
-        check("without --level-runs: every frame whole (2448 points each), nothing logged about level runs",
-              rc == 0 and per == {k: 2448 for k in ids} and "level runs" not in log, (rc, per, log[-600:]))
+        # what the extractor keeps today, column by column (its defaults), and what the filter drops
+        today, level_ok = {}, {}
+        for ep, (cam, rows) in frames.items():
+            sig = (sig_tail if ep == t0 + 1800 else np.ones(c.size, int)).astype(bool)
+            k = sig & X.local_coverage_mask(sig, 120, 0.60)
+            if cam == "c2":
+                k &= X.straightness_mask(rows.copy(), 31, 0.05)
+            today[str(ep)] = k
+            level_ok[str(ep)] = mask(c, rows, settings())[0] if cam == "c2" else np.ones(c.size, bool)
+        check("without --level-runs: every frame as the extractor keeps it today (the tail frame's no-signal "
+              "end left out), nothing logged about level runs",
+              rc == 0 and per == {k: int(v.sum()) for k, v in today.items()} and per[str(t0)] == 2448
+              and per[str(t0 + 1800)] < 2300 and "level runs" not in log, (rc, per, log[-600:]))
         try:
             old = subprocess.run(["git", "-C", str(HERE), "show", f"{BASE_COMMIT}:extract_elevation_contours.py"],
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
@@ -262,18 +296,28 @@ def test_extract():
                   same, r.stdout[-400:])
 
         rc, per, log, _ = run_extract(HERE / "extract_elevation_contours.py", d, ["--level-runs", str(d / "level.json")])
-        n_tail = 2448 - per.get(str(t0 + 1800), 0)
+        tail_id = str(t0 + 1800)
+        first = int(np.argmin(level_ok[tail_id]))
         check("with --level-runs: the good c2 frame and the c1 frame with a level tail whole (the file names c2 "
               "only)", rc == 0 and per.get(str(t0)) == 2448 and per.get(str(t0 + 5400)) == 2448, (rc, per))
-        check("... the c2 frame's level tail dropped (548 columns from 1900, give or take 12)",
-              548 <= n_tail <= 560, n_tail)
+        check("... the c2 frame's level tail dropped from within 12 columns of 1900: its points are the columns "
+              "kept today less the level run, exactly",
+              1888 <= first <= 1900 and not level_ok[tail_id][first:].any()
+              and per.get(tail_id) == int((today[tail_id] & level_ok[tail_id]).sum()), (per.get(tail_id), first))
         check("... the c2 frame level from column 1000 then fails --min-coverage (59% of it level)",
               str(t0 + 3600) not in per and "Skipped (coverage < 50%)" in log, (per, log[-600:]))
-        want = f"Trimmed (level runs)     : {n_tail + 1448 + 0} column(s) in 2 frame(s) of c2 -- 150+ columns"
+        n_trim = sum(int((today[k] & ~level_ok[k]).sum()) for k in (tail_id, str(t0 + 3600)))
+        want = (f"Trimmed (level runs)     : {n_trim} column(s) in 2 frame(s) of c2 -- 150+ columns flatter than "
+                f"0.08 rows per column (151-column fits; --level-runs {d / 'level.json'}), where the line ran on flat")
         got = [ln for ln in log.splitlines() if ln.startswith("Trimmed (level runs)")]
-        check("... the log counts the columns and frames trimmed", len(got) == 1
-              and got[0].startswith("Trimmed (level runs)     : ") and " in 2 frame(s) of c2 -- 150+ columns "
-              "flatter than 0.08 rows per column (151-column fits; --level-runs " in got[0], (got, want))
+        check("... the log counts the columns trimmed (not those already left out as no-signal) and the frames",
+              got == [want] and n_trim < int((~level_ok[tail_id]).sum()) + int((~level_ok[str(t0 + 3600)]).sum()),
+              (got, want))
+        rc, per, log, _ = run_extract(HERE / "extract_elevation_contours.py", d,
+                                      ["--level-runs", str(d / "level.json"), "--include-no-signal"])
+        check("with --include-no-signal: a NOTE that it is not applied, every frame whole",
+              rc == 0 and "NOTE: --level-runs " in log and "not applied with --include-no-signal" in log
+              and per == {k: 2448 for k in ids}, (per, log[-400:]))
 
         (d / "bad.json").write_text('{"cameras": ["c2"]}')
         rc, per, log, _ = run_extract(HERE / "extract_elevation_contours.py", d, ["--level-runs", str(d / "bad.json")])
@@ -284,8 +328,23 @@ def test_extract():
         check("a missing settings file: exit 1 saying so", rc == 1 and "ERROR: --level-runs " in log, log[-300:])
 
 
+def test_station_file():
+    print("level_run_filter.json in the waterline folder (when it is installed)")
+    f = HERE / "level_run_filter.json"
+    if not f.exists():
+        print("  --  not installed (the filter is off): nothing to check")
+        return
+    try:
+        cfg = X.load_level_runs(str(f))
+        ok = True
+    except ValueError as exc:
+        cfg, ok = str(exc), False
+    check("it loads (a bad file would stop the cron's contour step)", ok, cfg)
+
+
 def main():
     test_load()
+    test_station_file()
     test_mask()
     test_ground_truth()
     test_extract()
