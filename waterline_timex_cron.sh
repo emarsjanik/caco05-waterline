@@ -529,7 +529,7 @@ build_model_series() {
     mkdir -p "$MODEL_WORK" "$DEM_SERIES_MODEL"
     rm -f "$mc" "$mq" "$mg"
     if ! python3 "$BASE/extract_elevation_contours.py" "$GNSSR_SPLINE" \
-            --processed-dir "$ARCHIVE_CSV" $waves_arg $model_setup_arg $qc_arg \
+            --processed-dir "$ARCHIVE_CSV" $waves_arg $model_setup_arg $qc_arg $level_arg \
             --timing-mode "$TIMING_MODE" \
             --output "$mc" >> "$LOG" 2>&1; then
         log "WARNING: model-only DEM series: contour extraction failed (see above); $DEM_SERIES_MODEL not updated"
@@ -913,6 +913,27 @@ python3 "$BASE/fetch_tide_gauge.py" --station "$TIDE_GAUGE" --days "$gauge_days"
     || log "WARNING: tide gauge $TIDE_GAUGE download failed; using the existing gauge archive"
 qc_arg=""
 [ -f "$GAUGE_CSV" ] && qc_arg="--gnssr-qc-reference $GAUGE_CSV"
+# THE LEVEL-RUN FILTER (CACO-05 only: no waterline_station.conf). Where the
+# detector loses the water's edge it runs on flat, and on c2 those level
+# stretches showed as horizontal pieces over open water and as level tails at
+# the near (right) end of good lines (docs/VALIDATION.md 2.14).
+# level_run_filter.json names the cameras and the limits; the contour step
+# (extract_elevation_contours.py --level-runs) drops those stretches from the
+# lines it reads, so the maps, the ground file and the DEMs leave them out.
+# The detections in the archive are not changed. Both contour runs get it (the
+# station's and the model-only DEM series). To stop it without editing
+# anything: touch level_run_filter.off here; remove that file to use it again.
+if [ ! -f "$BASE/waterline_station.conf" ] && [ -f "$BASE/level_run_filter.json" ]; then
+    if [ -e "$BASE/level_run_filter.off" ]; then
+        level_arg=""
+        log "level-run filter: off ($BASE/level_run_filter.off), the lines as the detector drew them"
+    else
+        level_arg="--level-runs $BASE/level_run_filter.json"
+        log "level-run filter: $BASE/level_run_filter.json (long level stretches dropped from the lines; to stop it: touch $BASE/level_run_filter.off)"
+    fi
+else
+    level_arg=""
+fi
 
 # 5c. Optical wave gauge: owg.sh runs both wave models on the new c2
 #     bright images (it also runs hourly from its own cron entry, and
@@ -1020,7 +1041,7 @@ else
     fi
 
     python3 "$BASE/extract_elevation_contours.py" "$GNSSR_SPLINE" \
-        --processed-dir "$ARCHIVE_CSV" $waves_arg $setup_arg $qc_arg \
+        --processed-dir "$ARCHIVE_CSV" $waves_arg $setup_arg $qc_arg $level_arg \
         --timing-mode "$TIMING_MODE" \
         --output "$CONTOURS" >> "$LOG" 2>&1
     if [ $? -ne 0 ]; then

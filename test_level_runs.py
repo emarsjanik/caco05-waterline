@@ -1,0 +1,301 @@
+#!/usr/bin/env python3
+"""
+Tests For The Level-Run Filter (extract_elevation_contours.py --level-runs)
+=========================================================================
+Plain python3 (no pytest needed on the station):
+
+    python3 test_level_runs.py
+
+WHAT.
+  * load_level_runs: the candidate settings file
+    (diagnostics/c2_nearfield/level_run_filter.json) loads; a file with a key
+    missing or extra, an even or out-of-range window, max_slope 0 or 1, an
+    unknown camera, a true/false or a fractional number, or no JSON at all is
+    refused, saying why.
+  * level_run_mask:
+      - a sloping line (0.3 rows per column, c2's slope) with a little noise:
+        nothing dropped, nor one sloping the other way;
+      - a level tail from column 1900: dropped from within 12 columns of
+        where it starts to the line's end;
+      - a level piece in the middle, at another row (over open water): that
+        piece exactly;
+      - a level stretch shorter than min_run: kept;
+      - every other column only (a detector --step): the same tail;
+      - a line shorter than the window: nothing.
+  * The 54 hand-traced c2 lines of ground_truth/ (the tracing tool's padded,
+    constant ends left out: those are not traced): not one column dropped
+    with the candidate settings. Their padded ends, level by construction,
+    are what it finds when they are left in.
+  * extract_elevation_contours.py end to end, on made-up c2 and c1 frames:
+      - without --level-runs: the contour file and the log the same to the
+        byte as main's extractor (git history; skipped without it);
+      - with it: a c2 frame's level tail dropped and counted in the log; a
+        c2 frame mostly level then fails --min-coverage; a good c2 frame and
+        a c1 frame with a level tail (the file names c2 only) untouched;
+      - a bad settings file: exit 1 saying why, before any frame is read.
+"""
+import csv
+import glob
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+sys.dont_write_bytecode = True
+import numpy as np                          # noqa: E402
+import extract_elevation_contours as X     # noqa: E402
+
+CANDIDATE = HERE / "diagnostics" / "c2_nearfield" / "level_run_filter.json"
+BASE_COMMIT = "0f18249"     # main before the filter
+failures = []
+
+
+def check(name, cond, detail=""):
+    print(("  ok  " if cond else "  FAIL ") + name + ("" if cond else f"  ({detail})"))
+    if not cond:
+        failures.append(name)
+
+
+def settings():
+    return X.load_level_runs(str(CANDIDATE))
+
+
+def mask(columns, rows, cfg):
+    return X.level_run_mask(columns, rows, cfg["window"], cfg["max_slope"], cfg["min_run"], cfg["tolerance"])
+
+
+def test_load():
+    print("load_level_runs")
+    cfg = settings()
+    check("the candidate file loads: c2 only, window 151, max_slope 0.08, min_run 150, tolerance 3",
+          cfg == {"cameras": ["c2"], "window": 151, "max_slope": 0.08, "min_run": 150, "tolerance": 3.0}, cfg)
+    good = json.loads(CANDIDATE.read_text())
+    bad = [
+        ("a key missing", {k: v for k, v in good.items() if k != "tolerance"}, "needs exactly the keys"),
+        ("an extra key", dict(good, step=2), "needs exactly the keys"),
+        ("an even window", dict(good, window=150), "must be odd"),
+        ("a window too small", dict(good, window=11), "must be 21-801"),
+        ("max_slope 0", dict(good, max_slope=0), "above 0 and below 1"),
+        ("max_slope 1", dict(good, max_slope=1), "above 0 and below 1"),
+        ("an unknown camera", dict(good, cameras=["c3"]), "a list of c1 and/or c2"),
+        ("no cameras", dict(good, cameras=[]), "a list of c1 and/or c2"),
+        ("a camera twice", dict(good, cameras=["c2", "c2"]), "a list of c1 and/or c2"),
+        ("true for a number", dict(good, min_run=True), "not a whole number"),
+        ("a fractional min_run", dict(good, min_run=150.5), "not a whole number"),
+        ("a text number", dict(good, tolerance="3"), "not a number"),
+        ("a negative tolerance", dict(good, tolerance=-1), "must be 0.0-20.0"),
+        ("a list, not an object", [good], "needs exactly the keys"),
+    ]
+    with tempfile.TemporaryDirectory() as d:
+        for name, obj, why in bad:
+            p = os.path.join(d, "s.json")
+            with open(p, "w") as fh:
+                json.dump(obj, fh)
+            try:
+                X.load_level_runs(p)
+                got = "loaded"
+            except ValueError as exc:
+                got = str(exc)
+            check(f"refused, saying why: {name}", why in got, got)
+        p = os.path.join(d, "s.json")
+        with open(p, "w") as fh:
+            fh.write("{cameras: c2}")
+        try:
+            X.load_level_runs(p)
+            got = "loaded"
+        except ValueError as exc:
+            got = str(exc)
+        check("refused, saying why: not JSON", got.startswith("not JSON"), got)
+
+
+def test_mask():
+    print("level_run_mask")
+    cfg = settings()
+    rng = np.random.default_rng(7)
+    c = np.arange(2448)
+    good = 160 + 0.3 * c + rng.normal(0, 0.4, c.size)
+    keep, runs = mask(c, good, cfg)
+    check("a line sloping 0.3 rows per column: nothing dropped", keep.all() and runs == [], runs)
+    keep, runs = mask(c, 900 - 0.3 * c + rng.normal(0, 0.4, c.size), cfg)
+    check("one sloping the other way: nothing dropped", keep.all() and runs == [], runs)
+
+    tail = good.copy()
+    tail[1900:] = good[1900] + rng.normal(0, 0.2, c.size - 1900)
+    keep, runs = mask(c, tail, cfg)
+    first = int(np.argmin(keep))
+    check("a level tail from column 1900: one run, dropped from within 12 columns of 1900 to the end",
+          len(runs) == 1 and 1888 <= first <= 1900 and not keep[first:].any() and keep[:first].all()
+          and runs[0][:2] == (first, 2447), (runs, first))
+
+    piece = good.copy()
+    piece[1500:2100] = 500 + rng.normal(0, 0.2, 600)
+    keep, runs = mask(c, piece, cfg)
+    check("a level piece over open water, columns 1500-2099: that piece exactly",
+          len(runs) == 1 and runs[0][:2] == (1500, 2099) and int((~keep).sum()) == 600, runs)
+
+    short = good.copy()
+    short[1000:1120] = good[1000]
+    keep, runs = mask(c, short, cfg)
+    check("a level stretch of 120 columns (under min_run): kept", keep.all() and runs == [], runs)
+
+    keep, runs = mask(c[::2], tail[::2], cfg)
+    first = int(c[::2][np.argmin(keep)])
+    check("every other column (a detector --step): the same tail, counted in columns",
+          len(runs) == 1 and 1886 <= first <= 1900 and runs[0][1] == 2446, (runs, first))
+
+    keep, runs = mask(np.arange(100), np.full(100, 300.0), cfg)
+    check("a line shorter than the window: nothing dropped", keep.all() and runs == [], runs)
+
+
+def unpadded(rows):
+    """The hand-traced line without its constant ends (collect_ground_truth.py pads with np.interp)."""
+    a, b = 0, len(rows) - 1
+    while a + 1 < len(rows) and rows[a + 1] == rows[0]:
+        a += 1
+    while b - 1 > 0 and rows[b - 1] == rows[-1]:
+        b -= 1
+    return a, b + 1
+
+
+def test_ground_truth():
+    print("the hand-traced c2 lines (ground_truth/)")
+    cfg = settings()
+    files = sorted(glob.glob(str(HERE / "ground_truth" / "*.c2.*.csv")))
+    dropped, padded = {}, []
+    for f in files:
+        with open(f) as fh:
+            rd = list(csv.DictReader(fh))
+        cols = np.array([int(r["Column"]) for r in rd])
+        rows = np.array([float(r["Row"]) for r in rd])
+        a, b = unpadded(rows)
+        keep, _runs = mask(cols[a:b], rows[a:b], cfg)
+        if not keep.all():
+            dropped[os.path.basename(f)] = int((~keep).sum())
+        keep, runs = mask(cols, rows, cfg)
+        if runs:
+            padded.append((os.path.basename(f)[:10], runs[0][0]))
+    check(f"all {len(files)} lines (54 expected), their padded ends left out: not one column dropped",
+          len(files) == 54 and not dropped, dropped)
+    check("with the padded ends left in: only the two longest padded tails are found (10 Sep 16:30 from "
+          "column 1927, 11 Sep 11:00 from 2251)",
+          padded == [("1789057800", 1927), ("1789124400", 2251)], padded)
+
+
+def name(ep, cam):
+    t = datetime.fromtimestamp(ep, tz=timezone.utc)
+    return f"{ep}.{t:%a.%b.%d_%H_%M_%S}.GMT.{t:%Y}.CACO05.{cam}.timex.csv"
+
+
+def write_frame(folder, ep, cam, rows):
+    out = ["Column,Row,Confidence,Row_Precise,Peak_Sharpness,Has_Signal"]
+    for c, r in enumerate(rows):
+        out.append(f"{c},{int(r)},0.95,{r:.3f},0.5,1")
+    (folder / name(ep, cam)).write_text("\n".join(out) + "\n")
+
+
+def run_extract(script, d, extra=()):
+    out = d / "contours.csv"
+    if out.exists():
+        out.unlink()
+    r = subprocess.run([sys.executable, str(script), str(d / "tide.csv"), "--processed-dir", str(d / "processed"),
+                        "--output", str(out)] + list(extra),
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, cwd=str(d))
+    per = {}
+    if out.exists():
+        with open(out) as f:
+            for row in csv.DictReader(f):
+                per[row["source_file"][:10]] = per.get(row["source_file"][:10], 0) + 1
+    return r.returncode, per, r.stdout, (out.read_bytes() if out.exists() else b"")
+
+
+def test_extract():
+    print("extract_elevation_contours.py --level-runs")
+    rng = np.random.default_rng(11)
+    c = np.arange(2448)
+    t0 = 1796040000       # 2026-12-01 13:20 UTC
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d)
+        (d / "processed").mkdir()
+        good = 160 + 0.3 * c + rng.normal(0, 0.4, c.size)
+        tail = good.copy()
+        tail[1900:] = good[1900] + rng.normal(0, 0.2, c.size - 1900)
+        mostly = good.copy()
+        mostly[1000:] = good[1000] + rng.normal(0, 0.2, c.size - 1000)
+        frames = {t0: ("c2", good), t0 + 1800: ("c2", tail), t0 + 3600: ("c2", mostly), t0 + 5400: ("c1", tail)}
+        for ep, (cam, rows) in frames.items():
+            write_frame(d / "processed", ep, cam, rows)
+        tide = ["time,level"] + [f"{datetime.fromtimestamp(t0 - 3600 + k * 600, tz=timezone.utc):%Y-%m-%d %H:%M:%S},"
+                                 f"{0.2 + 0.01 * k:.4f}" for k in range(30)]
+        (d / "tide.csv").write_text("\n".join(tide) + "\n")
+        (d / "level.json").write_text(CANDIDATE.read_text())
+
+        rc, per, log, body = run_extract(HERE / "extract_elevation_contours.py", d)
+        ids = {str(ep): ep for ep in frames}
+        check("without --level-runs: every frame whole (2448 points each), nothing logged about level runs",
+              rc == 0 and per == {k: 2448 for k in ids} and "level runs" not in log, (rc, per, log[-600:]))
+        try:
+            old = subprocess.run(["git", "-C", str(HERE), "show", f"{BASE_COMMIT}:extract_elevation_contours.py"],
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
+                                 check=True).stdout
+        except (OSError, subprocess.CalledProcessError):
+            old = None
+        if old is None:
+            print("  --  main's extractor not in the git history here: the byte-for-byte check is skipped")
+        else:
+            (d / "old_extract.py").write_text(old)
+            env_path = d / "old_extract.py"
+            # the old script imports its neighbours (station_env, timex_timing, ...) from HERE
+            r = subprocess.run([sys.executable, "-c",
+                                "import sys, runpy; sys.path.insert(0, sys.argv[1]); sys.argv = sys.argv[2:]; "
+                                "runpy.run_path(sys.argv[0], run_name='__main__')",
+                                str(HERE), str(env_path), str(d / "tide.csv"), "--processed-dir",
+                                str(d / "processed"), "--output", str(d / "old.csv")],
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, cwd=str(d))
+            same = (r.returncode == 0 and (d / "old.csv").read_bytes() == body
+                    and r.stdout.replace(str(d / "old.csv"), "OUT") == log.replace(str(d / "contours.csv"), "OUT"))
+            check("without --level-runs: the contour file and the log the same to the byte as main's extractor",
+                  same, r.stdout[-400:])
+
+        rc, per, log, _ = run_extract(HERE / "extract_elevation_contours.py", d, ["--level-runs", str(d / "level.json")])
+        n_tail = 2448 - per.get(str(t0 + 1800), 0)
+        check("with --level-runs: the good c2 frame and the c1 frame with a level tail whole (the file names c2 "
+              "only)", rc == 0 and per.get(str(t0)) == 2448 and per.get(str(t0 + 5400)) == 2448, (rc, per))
+        check("... the c2 frame's level tail dropped (548 columns from 1900, give or take 12)",
+              548 <= n_tail <= 560, n_tail)
+        check("... the c2 frame level from column 1000 then fails --min-coverage (59% of it level)",
+              str(t0 + 3600) not in per and "Skipped (coverage < 50%)" in log, (per, log[-600:]))
+        want = f"Trimmed (level runs)     : {n_tail + 1448 + 0} column(s) in 2 frame(s) of c2 -- 150+ columns"
+        got = [ln for ln in log.splitlines() if ln.startswith("Trimmed (level runs)")]
+        check("... the log counts the columns and frames trimmed", len(got) == 1
+              and got[0].startswith("Trimmed (level runs)     : ") and " in 2 frame(s) of c2 -- 150+ columns "
+              "flatter than 0.08 rows per column (151-column fits; --level-runs " in got[0], (got, want))
+
+        (d / "bad.json").write_text('{"cameras": ["c2"]}')
+        rc, per, log, _ = run_extract(HERE / "extract_elevation_contours.py", d, ["--level-runs", str(d / "bad.json")])
+        check("a bad settings file: exit 1 saying why, before any frame is read",
+              rc == 1 and "ERROR: --level-runs " in log and "needs exactly the keys" in log
+              and "processed shoreline file" not in log, log[-400:])
+        rc, per, log, _ = run_extract(HERE / "extract_elevation_contours.py", d, ["--level-runs", str(d / "none.json")])
+        check("a missing settings file: exit 1 saying so", rc == 1 and "ERROR: --level-runs " in log, log[-300:])
+
+
+def main():
+    test_load()
+    test_mask()
+    test_ground_truth()
+    test_extract()
+    if failures:
+        print(f"\n{len(failures)} FAILED:")
+        for f in failures:
+            print(f"  - {f}")
+        sys.exit(1)
+    print("\nall level-run tests passed")
+
+
+if __name__ == "__main__":
+    main()
