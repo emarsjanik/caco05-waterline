@@ -93,7 +93,7 @@ for v in base level; do
     $PY "$B/extract_elevation_contours.py" "$GNSSR" --processed-dir "$O/csv" $qc $extra \
         --timing-mode legacy --output "$O/$v/contours.csv" > "$O/$v/extract.log" 2>&1
     echo "extract: exit $?"
-    grep -E "^(Frames used|Wrote|Trimmed|Skipped \(coverage|Skipped \(mostly|Staircase|Dropped \(no signal)" "$O/$v/extract.log"
+    grep -E "^(Frames used|Wrote|Trimmed|Kept|Skipped|Staircase|Dropped \(no signal\)|Tide-direction|   c2 +20[0-9-]+ |   dropped [0-9]+ point)" "$O/$v/extract.log"
     $PY "$B/waterline_consistency.py" "$O/$v/contours.csv" --output "$O/$v/contours_qc.csv" \
         --report "$O/$v/consistency_report.csv" > "$O/$v/consistency.log" 2>&1
     echo "consistency: exit $?; $(grep '^CONSISTENCY ' "$O/$v/consistency.log" | tail -1)"
@@ -116,7 +116,7 @@ if [ "${PIPESTATUS[0]}" -ne 0 ]; then
     exit 1
 fi
 
-tar -czf /tmp/c2level_results.tgz -C /tmp c2level/SUMMARY.txt c2level/frames.csv c2level/overlays \
+tar -czf /tmp/c2level_results.tgz -C /tmp c2level/SUMMARY.txt c2level/frames.csv c2level/short_pieces.csv c2level/overlays \
     c2level/base/map_c2_"$FROM"_"$TO".png c2level/level/map_c2_"$FROM"_"$TO".png \
     c2level/base/extract.log c2level/level/extract.log 2>/dev/null
 echo

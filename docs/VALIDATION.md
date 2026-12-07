@@ -1298,8 +1298,14 @@ stops where the real line slopes away (on a made-up line with a level tail from 
 from 1891). Columns out of order, a column twice or a row that is not a number (never in the
 detector's CSVs) leave the line untouched. Judged on every column the
 detector wrote (as the straightness test is), folded into the kept columns before anything else is
-judged; the rest of the line is kept, and the frame is then held to `--min-coverage` as always. The
-log has one `Trimmed (level runs)` line.
+judged; the rest of the line is kept. A line it shortens that would have been used without it (the
+staircase check, then `--min-coverage`, 50%, judged on its columns before the level runs are dropped)
+is then held to `--partial-min-coverage` (25%, never more than `--min-coverage`), as the detector's
+partial lines are: what is left is the line without its flat pieces, and those pieces were what held
+good half-width lines over 50% (below). A line under 50% or a staircase without the filter gets no
+such floor. Every other frame is held to `--min-coverage` as always. The log has a `Trimmed (level
+runs)` line and a `Kept (shortened by level runs)` line (the frames of the output kept only by that
+floor, after the tide-direction check).
 
 Settings (`diagnostics/c2_nearfield/level_run_filter.json`, the candidate): c2 only, `window` 151,
 `max_slope` 0.08, `min_run` 150, `tolerance` 3 px. On the 54 hand-traced c2 lines (the tracing tool's
@@ -1333,7 +1339,35 @@ those it keeps. Everything goes to `/tmp/c2level` (last run's results removed fi
 
     cd /mnt/I2Rgus_Data/waterline && nohup bash diagnostics/c2_nearfield/level_runs_test.sh > /tmp/c2level_run.log 2>&1 &
 
-Results: not yet run (filled in after the run on CACO-05).
+**First run** (CACO-05, 7 Dec 2026, the c2 lines of 23 Nov-6 Dec, 199 lines; the filter as merged in
+#113, with every shortened line still held to 50%):
+- The 54 hand-traced lines: 0 columns dropped. On the station's own detections of the 12 hand-traced
+  11 Sep timex frames the 52 columns it drops have a median row error of 17.6 px, the 24,891 it keeps
+  7.0 px.
+- 18,624 columns dropped from 85 lines (5.7% of the columns kept today), 73% of them in the near (right)
+  30% of the picture. The overlays show what it was for: 29 Nov 15:30 follows the water's edge on the left
+  half, then runs level out over open water (most of that already no-signal or straight; the filter took
+  the last 147 columns); 5 Dec 14:30 runs level while the lower edge of the bright swash band slopes on
+  below it, so a strong edge (99% Has_Signal there) does not make a level run real. The one doubtful cut
+  is a 277-column level bridge in the middle of a good line (5 Dec 12:15, fog).
+- The consistency filter then had less to do: 3 lines dropped (5 without), 25 trimmed (44), 3.9% of the
+  points (5.7%), 0 unclear column bins (16).
+- The map went from 174 to 146 lines. 8 lines (29 Nov 15:30 and 16:00, 1 Dec 16:30 and 16:45, 2 Dec 12:00,
+  3 Dec 14:00 and 16:00, 4 Dec 19:45) lost 48-276 flat columns and fell to 43-49% coverage, under
+  `--min-coverage`, and with them their left parts (on 29 Nov 15:30, checked by eye, good shoreline):
+  hence the partial-line floor above. 5 Dec went as a whole
+  in the tide-direction check: 10/14 (71%) without the filter, 9/13 (69%) with it, against 70%. That day
+  was at the limit anyway (fog; on 14:30 the line jumps from the upper to the lower edge of the bright
+  band), and over the judged days the agreement went up, 98/118 (83.1%) to 95/112 (84.8%), with 2 Dec
+  70% -> 79% and 3 Dec 83% -> 91%.
+- Short flat pieces remained on the map (dashes above the band right of centre, a short level end at the
+  bottom right): under `min_run`. The test now lists the level pieces of about 70 columns or more that the
+  filter keeps (31-column fits; at least 80% of the piece kept after the filter, so not the edges of a
+  stretch it dropped), in `short_pieces.csv`, each with its offset from the rest of its line nearby and
+  its gap to it, and draws the most seaward, then those standing alone (`short_*.jpg`, the piece in
+  magenta). The hand-traced lines have 11
+  such pieces, at -35, -12 ... +6 px from their line: a rule for stray pieces would have to sit well
+  beyond 35 px seaward. Not yet decided: the second run shows what the remaining ones are.
 
 Tests: `test_level_runs.py` (the settings file and its refusals; synthetic lines: a sloping line, a
 level tail, a level piece over open water, a short level stretch, a detector `--step`; the hand-traced
@@ -1342,7 +1376,12 @@ trimmed count exact) and
 `test_station_overlay.py` part j (both contour runs, the off switch, never with a station file). An
 independent review on a copy of the station found no serious bug; its findings (the end's half-window
 held to the tolerance, the trimmed count, the test script's stops and date checks) are fixed, each
-with a test.
+with a test. A second review, of the partial-line floor, found that it was granted on the columns
+before the staircase trim (so a line the staircase check leaves under 50%, or drops, could get it) and
+that the short-piece list could hold the edges of stretches the filter had dropped; both are fixed,
+the first with tests (a staircase frame, a frame under 50% only through the straightness test, a
+partial line with a level stretch, `--partial-min-coverage` over `--min-coverage`) that fail without
+the fix.
 
 ## 3. Survey-date products (`survey_products.py`)
 
