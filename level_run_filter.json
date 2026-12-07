@@ -1,1 +1,1 @@
-{"cameras": ["c2"], "window": 151, "max_slope": 0.08, "min_run": 150, "tolerance": 3.0}
+{"cameras": ["c2"], "window": 151, "max_slope": 0.08, "min_run": 150, "tolerance": 3.0, "end_side": "right", "end_window": 31, "end_min_run": 40}
