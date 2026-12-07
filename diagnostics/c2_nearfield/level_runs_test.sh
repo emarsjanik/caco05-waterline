@@ -100,7 +100,7 @@ for v in base level; do
         --report "$O/$v/consistency_report.csv" > "$O/$v/consistency.log" 2>&1
     echo "consistency: exit $?; $(grep '^CONSISTENCY ' "$O/$v/consistency.log" | tail -1)"
     $PY "$B/daily_elevation_map.py" "$O/$v/contours_qc.csv" "$B/archive/images_timex" c2 \
-        "$O/$v/map_c2_${FROM}_${TO}.png" --start-date "$FROM" --end-date "$TO" > "$O/$v/map.log" 2>&1
+        "$O/$v/map_c2_${FROM}_${TO}.png" --start-date "$FROM" --end-date "$TO" --no-bands > "$O/$v/map.log" 2>&1
     echo "map: exit $?; $(grep -E "^(Waterlines drawn|Saved)" "$O/$v/map.log" | tr '\n' ' ')"
 done
 for v in base level; do

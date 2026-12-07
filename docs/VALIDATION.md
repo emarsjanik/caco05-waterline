@@ -1416,6 +1416,19 @@ and to switch it on, `level_run_filter.json` becomes that candidate. Tests: `tes
 under ~45 columns or under 80% kept not; one before columns not kept; the hand-traced lines; extract end
 to end with its own log line).
 
+**Test run of the level-end rule** (CACO-05, 7 Dec 2026, the c2 lines of 23 Nov-6 Dec, 199 lines,
+`SETTINGS=.../level_run_filter_ends.json`): 2,800 columns dropped as level ends from 30 lines (more than
+the 18 right-end pieces of `short_pieces.csv`: the ends whose flat runs on into columns not kept count
+now); the map 154 lines, as without the rule (9 kept by the partial-line floor, 8 before); the
+hand-traced lines 0 columns dropped; 5 Dec as before (69%). On the map the level end at the bottom right
+and the short level stubs at the right edge are gone; the gently sloping ends above the band right of
+centre stay (not level).
+
+**Switched on** 7 Dec 2026: `level_run_filter.json` is the ends candidate
+(`diagnostics/c2_nearfield/level_run_filter_ends.json`). To go back to the long runs only, without
+stopping the filter: put `level_run_filter.json` back to `diagnostics/c2_nearfield/level_run_filter.json`.
+The read-only test's maps are drawn with `--no-bands`, as the cron's are.
+
 Tests: `test_level_runs.py` (the settings file and its refusals; synthetic lines: a sloping line, a
 level tail, a level piece over open water, a short level stretch, a detector `--step`; the hand-traced
 lines; extract end to end, with and without the option, against main's extractor byte for byte, the
