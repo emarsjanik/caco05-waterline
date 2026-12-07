@@ -879,6 +879,24 @@ def level_run_mask(columns, rows, window, max_slope, min_run, tolerance):
     return keep, runs
 
 
+def used_without_level(columns, rows, total_columns, args):
+    """
+    True when a frame's kept columns (before the level runs are dropped)
+    would pass the staircase check and --min-coverage, as the frame loop
+    judges them: the --level-runs partial-line floor is only for a line the
+    filter shortened, not for one already too short or a staircase.
+    """
+    n = len(columns)
+    if args.cliff_px > 0 and n > 1:
+        labels, n_cliffs = cliff_segments(columns, rows, args.cliff_window, args.cliff_px)
+        if n_cliffs:
+            best = int(np.bincount(labels).max())
+            if best < args.cliff_min_run * n:
+                return False
+            n = best
+    return n / max(total_columns, 1) >= args.min_coverage
+
+
 def local_coverage_mask(has_signal, window, min_fraction):
     """
     Marks columns that sit in a NEIGHBOURHOOD with adequate signal,
@@ -1062,9 +1080,10 @@ def main():
                              "saved with under 60%% of its columns carrying signal and keeping only "
                              "its long clear runs (at least 30%% of the columns in runs of at least "
                              "10%%; the hazy rest flagged no-signal). Those are contiguous stretches "
-                             "of waterline, not the scattered survivors --min-coverage keeps out; "
-                             "every other frame is judged by --min-coverage exactly as before. Set "
-                             "0 to disable.")
+                             "of waterline, not the scattered survivors --min-coverage keeps out. "
+                             "With --level-runs, a line the level runs shorten that would have been "
+                             "used without them is held to it too. Every other frame is judged by "
+                             "--min-coverage exactly as before. Set 0 to disable (for those lines too).")
     parser.add_argument("--level-runs", default=None, metavar="FILE",
                         help="Drop the LEVEL RUNS of the lines of the cameras FILE names: long stretches "
                              "running nearly level across the picture, where the detector lost the "
@@ -1283,7 +1302,7 @@ def main():
     cliff_trimmed = 0
     level_trimmed = 0
     level_frames = 0
-    level_floor_kept = 0
+    level_floor_stems = set()
 
     for path in shoreline_files:
         epoch = extract_epoch_from_filename(path.name)
@@ -1363,10 +1382,12 @@ def main():
 
             # Level runs (--level-runs): judged, like straightness, on the
             # full row series, and folded into `keep` before the subset.
-            # A line they shorten that was long enough before is then held
-            # to the partial-line floor: what is left is the line without
-            # its flat pieces, and on CACO-05 (Nov-Dec 2026) those pieces
-            # were what held good half-width lines over --min-coverage.
+            # A line they shorten that would have been used without them is
+            # then held to the partial-line floor: what is left is the line
+            # without its flat pieces, and on CACO-05 (Nov-Dec 2026) those
+            # pieces were what held good half-width lines over
+            # --min-coverage. "Used without them" is judged as the frame is
+            # below: the staircase check, then --min-coverage.
             level_shortened = False
             if level_cfg is not None and camera in level_cfg["cameras"]:
                 level_ok, _runs = level_run_mask(columns, rows_full_for_straightness, level_cfg["window"],
@@ -1376,7 +1397,7 @@ def main():
                 if n_level:
                     level_trimmed += n_level
                     level_frames += 1
-                    level_shortened = int(keep.sum()) / max(total_columns, 1) >= args.min_coverage
+                    level_shortened = used_without_level(columns[keep], rows[keep], total_columns, args)
                 keep = keep & level_ok
 
             columns, rows, sharpness = columns[keep], rows[keep], sharpness[keep]
@@ -1405,7 +1426,7 @@ def main():
             floor = (min(args.partial_min_coverage, args.min_coverage) if partial_line or level_shortened
                      else args.min_coverage)
             if level_shortened and not partial_line and floor <= coverage < args.min_coverage:
-                level_floor_kept += 1
+                level_floor_stems.add(path.stem)
             if floor > 0.0 and coverage < floor:
                 skipped_low_coverage += 1
                 low_coverage_detail.append((path.stem, coverage, len(columns), total_columns))
@@ -1669,6 +1690,7 @@ def main():
                   f"{'/'.join(level_cfg['cameras'])} -- {level_cfg['min_run']}+ columns flatter than "
                   f"{level_cfg['max_slope']:g} rows per column ({level_cfg['window']}-column fits; "
                   f"--level-runs {args.level_runs}), where the line ran on flat")
+            level_floor_kept = len(level_floor_stems & {r[0] for r in output_rows})
             print(f"Kept (shortened by level runs): {level_floor_kept} frame(s) under "
                   f"{100*args.min_coverage:.0f}% coverage once their level runs were dropped, held to "
                   f"{100*min(args.partial_min_coverage, args.min_coverage):.0f}% as a partial line is")

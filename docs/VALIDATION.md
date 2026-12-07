@@ -1298,11 +1298,14 @@ stops where the real line slopes away (on a made-up line with a level tail from 
 from 1891). Columns out of order, a column twice or a row that is not a number (never in the
 detector's CSVs) leave the line untouched. Judged on every column the
 detector wrote (as the straightness test is), folded into the kept columns before anything else is
-judged; the rest of the line is kept. A line it shortens that passed `--min-coverage` (50%) before is
-then held to `--partial-min-coverage` (25%), as the detector's partial lines are: what is left is the
-line without its flat pieces, and those pieces were what held good half-width lines over 50% (below).
-Every other frame is held to `--min-coverage` as always. The log has a `Trimmed (level runs)` line and
-a `Kept (shortened by level runs)` line (the frames kept only by that floor).
+judged; the rest of the line is kept. A line it shortens that would have been used without it (the
+staircase check, then `--min-coverage`, 50%, judged on its columns before the level runs are dropped)
+is then held to `--partial-min-coverage` (25%, never more than `--min-coverage`), as the detector's
+partial lines are: what is left is the line without its flat pieces, and those pieces were what held
+good half-width lines over 50% (below). A line under 50% or a staircase without the filter gets no
+such floor. Every other frame is held to `--min-coverage` as always. The log has a `Trimmed (level
+runs)` line and a `Kept (shortened by level runs)` line (the frames of the output kept only by that
+floor, after the tide-direction check).
 
 Settings (`diagnostics/c2_nearfield/level_run_filter.json`, the candidate): c2 only, `window` 151,
 `max_slope` 0.08, `min_run` 150, `tolerance` 3 px. On the 54 hand-traced c2 lines (the tracing tool's
@@ -1359,8 +1362,10 @@ those it keeps. Everything goes to `/tmp/c2level` (last run's results removed fi
   70% -> 79% and 3 Dec 83% -> 91%.
 - Short flat pieces remained on the map (dashes above the band right of centre, a short level end at the
   bottom right): under `min_run`. The test now lists the level pieces of about 70 columns or more that the
-  filter keeps (`short_pieces.csv`: 31-column fits), each with its offset from the rest of its line
-  nearby, and draws the most seaward (`short_*.jpg`, the piece in magenta). The hand-traced lines have 11
+  filter keeps (31-column fits; at least 80% of the piece kept after the filter, so not the edges of a
+  stretch it dropped), in `short_pieces.csv`, each with its offset from the rest of its line nearby and
+  its gap to it, and draws the most seaward, then those standing alone (`short_*.jpg`, the piece in
+  magenta). The hand-traced lines have 11
   such pieces, at -35, -12 ... +6 px from their line: a rule for stray pieces would have to sit well
   beyond 35 px seaward. Not yet decided: the second run shows what the remaining ones are.
 
@@ -1371,7 +1376,12 @@ trimmed count exact) and
 `test_station_overlay.py` part j (both contour runs, the off switch, never with a station file). An
 independent review on a copy of the station found no serious bug; its findings (the end's half-window
 held to the tolerance, the trimmed count, the test script's stops and date checks) are fixed, each
-with a test.
+with a test. A second review, of the partial-line floor, found that it was granted on the columns
+before the staircase trim (so a line the staircase check leaves under 50%, or drops, could get it) and
+that the short-piece list could hold the edges of stretches the filter had dropped; both are fixed,
+the first with tests (a staircase frame, a frame under 50% only through the straightness test, a
+partial line with a level stretch, `--partial-min-coverage` over `--min-coverage`) that fail without
+the fix.
 
 ## 3. Survey-date products (`survey_products.py`)
 

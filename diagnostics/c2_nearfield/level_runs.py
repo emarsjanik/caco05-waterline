@@ -8,17 +8,21 @@ test, at the cron's defaults), and the level runs --level-runs SETTINGS_JSON
 would drop from them. (The staircase and mostly-straight frame checks are not
 repeated here: the exact counts are the extractor's own, in SUMMARY.txt.)
 A line the filter shortens that passed --min-coverage today is held to the
-partial-line floor afterwards, as the extractor does.
+partial-line floor afterwards, as the extractor does (here without the
+staircase check, so approximately).
 Writes OUT_DIR/frames.csv and OUT_DIR/overlays/*.jpg:
   red      what the filter drops
   green    what is kept
   grey     columns already left out today (no signal, sparse, straight)
   magenta  (short_*.jpg) a short level piece the filter KEEPS (below)
-Then the SHORT level pieces the filter keeps (about 70 columns or more, under its
-min_run; 31-column fits): OUT_DIR/short_pieces.csv, each with its offset from
-the rest of its line nearby (negative: above it, toward the sea) and its gap to
-it, and pictures of the most seaward. The same count on the hand-traced lines
-says how often a real line has such a piece.
+Then the SHORT level pieces the filter keeps: stretches of about 70 columns or
+more whose 31-column fits are level, made (at least 80%) of columns kept after
+the filter -- too short for it, or not level over its 151 columns:
+OUT_DIR/short_pieces.csv, each with its offset from the rest of its line nearby
+(negative: above it, toward the sea; empty when too little of the line is near)
+and its gap to it, and pictures of the most seaward first, then those standing
+alone. The same count on the hand-traced lines says how often a real line has
+such a piece.
 Then the hand-traced check: the 54 hand-traced c2 lines of ground_truth/ (May-Sep
 2026; their padded, constant ends left out) must lose nothing, and on the
 station's own detections of the 11 Sep 2026 timex frames, the columns dropped
@@ -54,13 +58,21 @@ def level(cfg, cols, rows):
 
 
 def short_pieces(cfg, cols, rows, kept):
-    """The short level pieces among the kept columns: (first, last, mean row, offset px, gap columns)."""
+    """
+    The short level pieces among the kept columns: (first, last, mean row,
+    offset px, gap columns), first and last being the piece's kept columns.
+    A level run mostly made of columns not kept (the filter's own drops, or
+    left out today) is not one: only its edges would be left.
+    """
     ok, runs = X.level_run_mask(cols, rows, SHORT_WINDOW, cfg["max_slope"], SHORT_MIN_RUN, cfg["tolerance"])
     out = []
-    for a, b, _m in runs:
-        inside = (cols >= a) & (cols <= b)
-        if int((inside & kept).sum()) < SHORT_MIN_RUN // 2:
+    for a0, b0, _m in runs:
+        run = (cols >= a0) & (cols <= b0)
+        mine = run & kept
+        if int(mine.sum()) < SHORT_MIN_RUN or mine.sum() < 0.8 * run.sum():
             continue
+        a, b = int(cols[mine].min()), int(cols[mine].max())
+        inside = (cols >= a) & (cols <= b)
         rest = kept & ~inside & (cols >= a - SHORT_NEAR) & (cols <= b + SHORT_NEAR)
         mid = 0.5 * (a + b)
         piece_row = float(rows[inside & kept].mean())
@@ -70,7 +82,8 @@ def short_pieces(cfg, cols, rows, kept):
         else:
             offset = float("nan")
         others = cols[kept & ~inside]
-        gap = int(min(np.abs(others - a).min(), np.abs(others - b).min())) if len(others) else -1
+        # columns between the piece and the nearest kept column of the rest of the line (0: touching)
+        gap = int(min(np.abs(others - a).min(), np.abs(others - b).min())) - 1 if len(others) else -1
         out.append((int(a), int(b), piece_row, offset, gap))
     return out
 
@@ -148,8 +161,8 @@ def main():
     print(f"pictures: {n_pic} in {od} (red dropped, green kept, grey already left out today)")
 
     print()
-    print(f"Short level pieces the filter keeps (about {SHORT_MIN_RUN + SHORT_WINDOW - 1}+ columns, under its {cfg['min_run']}; "
-          f"{SHORT_WINDOW}-column fits flatter than {cfg['max_slope']:g}):")
+    print(f"Short level pieces the filter keeps (about {SHORT_MIN_RUN + SHORT_WINDOW - 1}+ columns whose "
+          f"{SHORT_WINDOW}-column fits are flatter than {cfg['max_slope']:g}):")
     pieces = []
     for t in table:
         if not t["used_after"]:
@@ -163,13 +176,14 @@ def main():
         w.writeheader()
         w.writerows(pieces)
     sea = [p for p in pieces if p["offset_px"] != "" and p["offset_px"] < -20]
-    alone = [p for p in pieces if p["gap_columns"] > 30 or p["offset_px"] == ""]
+    alone = [p for p in pieces if p["gap_columns"] > 30 or p["gap_columns"] < 0 or p["offset_px"] == ""]
     print(f"  {len(pieces)} piece(s) in {len({p['stem'] for p in pieces})} line(s) used after the filter; "
           f"more than 20 px above (seaward of) the rest of the line nearby: {len(sea)}; "
           f"more than 30 columns from the rest of the line, or alone: {len(alone)}  ({out_dir}/short_pieces.csv)")
     by_stem = {t["stem"]: t for t in table}
-    worst = sorted(sea + [p for p in alone if p not in sea],
-                   key=lambda p: (p["offset_px"] if p["offset_px"] != "" else -1e9))[:N_SHORT_PICTURES]
+    # the most seaward first, then those standing alone (the furthest from their line first)
+    worst = (sorted(sea, key=lambda p: p["offset_px"])
+             + sorted([p for p in alone if p not in sea], key=lambda p: -p["gap_columns"]))[:N_SHORT_PICTURES]
     n_pic = 0
     for p in worst:
         cols, rows, before, ok = by_stem[p["stem"]]["_data"]
