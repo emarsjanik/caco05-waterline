@@ -1277,6 +1277,63 @@ which is 4 Dec UTC, so 3 Dec is a complete UTC day):
   more (dry run first) rebuilds them from the restored archive (the files it replaces kept in
   `dems_after_restore/`). Tests: `test_redetect_c2.py` (a fake BASE and a stub detector).
 
+### 2.14 The level-run filter: flat pieces of the c2 lines (`extract_elevation_contours.py --level-runs`; the detector is not changed)
+
+**What was wrong.** On the c2 map of 28 Nov-4 Dec 2026 (111 waterlines, after 2.13) some lines held
+straight, level pieces: pieces running across open water in the upper right, and level tails at the
+near (right) end of otherwise good lines. Where the detector loses the water's edge its solver runs on
+flat (the smoothness penalty with nothing to follow). The detector already trims a level tail of a
+partial line (`flat_end`), and extract drops what is flagged no-signal and what is dead straight (under
+0.05 px from a 31-column fit), but a flat stretch with some energy in the band and a little
+sub-pixel wiggle passes both.
+
+**The filter** (`level_run_mask`, after the detector, on the lines extract reads). The shoreline slopes
+across the c2 picture: 0.25-0.33 rows per column (the median of each of the 54 hand-traced c2 lines in
+`ground_truth/`). A stretch is dropped when at least `min_run` columns in a row have a local fit (over
+`window` columns, centred) flatter than `max_slope`, and the whole stretch fits a line flatter than
+`max_slope`; it is then widened along that line while the row stays within `tolerance` of it, which
+takes in the half-window at each side and the line's end, but stops where the real line slopes away
+(on a made-up line with a level tail from column 1900: dropped from 1891). Judged on every column the
+detector wrote (as the straightness test is), folded into the kept columns before anything else is
+judged; the rest of the line is kept, and the frame is then held to `--min-coverage` as always. The
+log has one `Trimmed (level runs)` line.
+
+Settings (`diagnostics/c2_nearfield/level_run_filter.json`, the candidate): c2 only, `window` 151,
+`max_slope` 0.08, `min_run` 150, `tolerance` 3 px. On the 54 hand-traced c2 lines (the tracing tool's
+padded, constant ends left out: `collect_ground_truth.py` pads with `np.interp`) the longest stretch of
+151-column fits flatter than 0.08 is 95 columns, so 150 leaves a margin, and the filter drops not one
+column of them. Left in, the padded ends of two lines (10 Sep 16:30 from column 1927, 11 Sep 11:00 from
+2251) are found: level tails by construction.
+
+**Where it acts.** Only on CACO-05 (no `waterline_station.conf`), only when `level_run_filter.json`
+is in the waterline folder (not yet: it is installed after the test below), on both contour runs of the
+cron (the station's and the model-only DEM series). The contour file is rebuilt from the whole archive
+every run, so from the first run with the file the maps, the ground file and the whole-archive and
+7-day DEMs leave the level runs out of every c2 line, old ones included; the dated DEMs, change maps
+and final weekly frames made before keep theirs. The detections in `archive/processed_timex` are not
+changed, and `survey_products.py` (the survey dates, the blind date among them) does not use it.
+**To stop it:** `touch level_run_filter.off` in the waterline folder (logged as off); remove that file
+to use it again. Without `level_run_filter.json` the cron and extract are as before (to the byte:
+`test_level_runs.py`, `test_station_overlay.py` part a).
+
+**The test before production** (`diagnostics/c2_nearfield/level_runs_test.sh`, read-only, on CACO-05):
+the station's own contour step on the c2 lines of a range of UTC days (default the 14 days before
+today), as it is and with the candidate settings, then the consistency filter and the c2 map of the
+range for both; per line, what the filter drops (`frames.csv`) and pictures of the lines it cuts most
+(red dropped, green kept, grey already left out); the hand-traced lines (must lose nothing); and on
+the station's own detections of the 11 Sep frames, the row error of the columns it drops against
+those it keeps. Everything goes to `/tmp/c2level` and `/tmp/c2level_results.tgz`; it refuses a range
+at or next to 2024-10-23.
+
+    cd /mnt/I2Rgus_Data/waterline && nohup bash diagnostics/c2_nearfield/level_runs_test.sh > /tmp/c2level_run.log 2>&1 &
+
+Results: not yet run (filled in after the run on CACO-05).
+
+Tests: `test_level_runs.py` (the settings file and its refusals; synthetic lines: a sloping line, a
+level tail, a level piece over open water, a short level stretch, a detector `--step`; the hand-traced
+lines; extract end to end, with and without the option, against main's extractor byte for byte) and
+`test_station_overlay.py` part j (both contour runs, the off switch, never with a station file).
+
 ## 3. Survey-date products (`survey_products.py`)
 
 One command per survey date builds the waterlines, a filtered copy, a DEM (+ GeoTIFFs), maps
