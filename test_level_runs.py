@@ -418,6 +418,8 @@ def test_station_file():
     except ValueError as exc:
         cfg, ok = str(exc), False
     check("it loads (a bad file would stop the cron's contour step)", ok, cfg)
+    check("it is the candidate the read-only test on CACO-05 ran (diagnostics/c2_nearfield/level_run_filter.json)",
+          ok and cfg == settings(), (cfg, settings()))
 
 
 def main():
