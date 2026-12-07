@@ -1401,8 +1401,10 @@ above the rest of the line; 12 had one at the far (left) end, at column 0 (55-83
 of the 11 short level pieces of the 54 hand-traced lines is at an end (all in the middle). So, optional
 in the settings file (all three keys or none), `end_side` "right", `end_window` 31, `end_min_run` 40:
 after the long runs, a level run of the 31-column fits holding the line's last kept column on that side,
-with at least 40 kept columns (80% of the run kept), is dropped too (`level_filter`; with the widening
-along the level line, level ends from about 45 columns). The log has a `Trimmed (level ends)` line; a
+with at least 40 kept columns (80% of the run up to the line's end kept, so a flat end that runs on into
+columns not kept still counts), is dropped too (`level_filter`; with the widening along the level line,
+level ends from about 45 columns where they join the line smoothly, about 55 where it steps to them).
+A line that then fails the staircase check is skipped, as with the long runs. The log has a `Trimmed (level ends)` line; a
 line it shortens counts for the partial-line floor as with the long runs. The candidate is
 `diagnostics/c2_nearfield/level_run_filter_ends.json`; the hand-traced lines lose nothing with it. To
 test it read-only on CACO-05:

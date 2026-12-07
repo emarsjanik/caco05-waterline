@@ -484,6 +484,50 @@ def test_ends():
     k[2360:2447:2] = False
     ok, _l, _r, e = run(end, keep=k)
     check("a level end only half of whose columns are kept: not dropped (under 80% kept)", not e, e)
+    k = allk.copy()
+    k[2388:] = False
+    flat_on = good_line.copy()
+    flat_on[2288:] = flat_on[2288] + rng.normal(0, 0.2, 160)
+    ok, _l, _r, e = run(flat_on, keep=k)
+    check("a 100-column level end whose flat runs on into 60 columns not kept (the solver's flat past the "
+          "signal): dropped (the 80% is of the line's own columns)",
+          len(e) == 1 and e[0][1] == 2387 and not (ok & k)[2300:].any(), e)
+    k = allk.copy()
+    k[2378:] = False
+    ok, _l, _r, e = run(flat_on, keep=k)
+    check("... with only 90 of its columns kept: dropped (90% of them is over 80%)",
+          len(e) == 1 and not (ok & k)[2300:].any(), e)
+    k = allk.copy()
+    k[2313:] = False
+    ok, _l, _r, e = run(flat_on, keep=k)
+    check("... with only 25 of its columns kept (the flat on into 135 not kept; 33 with the widening): kept, "
+          "under end_min_run", not e and (ok & k)[2288:2313].all(), e)
+    k = allk.copy()
+    k[2340:2448:10] = False
+    ok, _l, _r, e = run(end, keep=k)
+    check("a level end with every tenth column not kept (90% kept): dropped", len(e) == 1, e)
+    stepped = good_line.copy()
+    stepped[1840:1900] = stepped[1840] + rng.normal(0, 0.2, 60)
+    stepped[1900:] = stepped[1840] + 30 + rng.normal(0, 0.2, 548)
+    ok, long_ok, runs, e = run(stepped)
+    check("a 60-column level piece just before a long level tail (30 px apart): the tail dropped by the long "
+          "runs, then the piece as the line's new end",
+          len(runs) == 1 and runs[0][0] >= 1895 and len(e) == 1 and 1825 <= e[0][0] <= 1845 and e[0][1] <= 1899
+          and not ok[1845:].any() and ok[:e[0][0]].all() and ok[:1825].all(), (runs, e))
+    lcfg = dict(ends, end_side="left")
+    lefty = good_line.copy()
+    lefty[:100] = lefty[100] + rng.normal(0, 0.2, 100)
+    ok, _l, _r, e = run(lefty, cfg=lcfg)
+    ok2 = run(end, cfg=lcfg)[0]
+    check("end_side left: a 100-column level end on the left dropped, one on the right kept",
+          len(e) == 1 and e[0][0] == 0 and 100 <= e[0][1] <= 112 and ok[e[0][1] + 1:].all() and ok2.all(), e)
+    c2 = c[::2]
+    s2 = good_line.copy()
+    s2[2388:] = s2[2388] + rng.normal(0, 0.2, 60)
+    e_step = X.level_filter(ends, c2, s2[::2], np.ones(c2.size, bool))[3]
+    e_one = X.level_filter(ends, c, s2, allk)[3]
+    check("every other column (a detector --step): a 60-column level end dropped, as with every column "
+          "(end_min_run counted in columns)", len(e_step) == 1 and len(e_one) == 1, (e_step, e_one))
     short = good_line.copy()
     short[2413:] = short[2413] + rng.normal(0, 0.2, 35)
     check("a 35-column level end (under end_min_run; the rule takes level ends from about 45 columns): kept",
@@ -504,9 +548,11 @@ def test_ends():
         d = Path(d)
         (d / "processed").mkdir()
         t0 = 1796040000
-        frames = {t0: good_line, t0 + 1800: end, t0 + 3600: left}
+        frames = {t0: good_line, t0 + 1800: end, t0 + 3600: left, t0 + 5400: end}
+        sig53 = np.ones(c.size, int)
+        sig53[:1150] = 0                # 53% kept today; 49% once the level end is dropped
         for ep, rows in frames.items():
-            write_frame(d / "processed", ep, "c2", rows)
+            write_frame(d / "processed", ep, "c2", rows, sig53 if ep == t0 + 5400 else None)
         tide = ["time,level"] + [f"{datetime.fromtimestamp(t0 - 3600 + k * 600, tz=timezone.utc):%Y-%m-%d %H:%M:%S},"
                                  f"{0.2 + 0.01 * k:.4f}" for k in range(30)]
         (d / "tide.csv").write_text("\n".join(tide) + "\n")
@@ -514,7 +560,9 @@ def test_ends():
         (d / "level.json").write_text(CANDIDATE.read_text())
         rc, per, log, _ = run_extract(HERE / "extract_elevation_contours.py", d, ["--level-runs", str(d / "ends.json")])
         n_end = int((~run(end)[0]).sum())
-        want = (f"Trimmed (level ends)     : {n_end} column(s) in 1 frame(s) -- a level piece of 40+ kept columns "
+        k53 = sig53.astype(bool) & X.local_coverage_mask(sig53.astype(bool), 120, 0.60)
+        n_end53 = int((k53 & ~run(end, keep=k53)[0]).sum())
+        want = (f"Trimmed (level ends)     : {n_end + n_end53} column(s) in 2 frame(s) -- a level piece of 40+ kept columns "
                 f"at the right end of the line (31-column fits flatter than 0.08), too short for the long runs")
         got = [ln for ln in log.splitlines() if ln.startswith(("Trimmed (level", "Kept (shortened"))]
         check("extract with the ends candidate: the level end dropped (its points exactly), the left-end and the "
@@ -522,6 +570,11 @@ def test_ends():
               rc == 0 and per.get(str(t0 + 1800)) == 2448 - n_end and per.get(str(t0)) == 2448
               and per.get(str(t0 + 3600)) == 2448 and want in got
               and any(g.startswith("Trimmed (level runs)     : 0 column(s) in 0 frame(s)") for g in got), (per, got))
+        check("... a frame at 53% today, 49% once its level end is dropped: kept at the partial-line floor, "
+              "counted as kept by it",
+              per.get(str(t0 + 5400)) == int((k53 & run(end, keep=k53)[0]).sum())
+              and 0.25 < per[str(t0 + 5400)] / c.size < 0.5 and 0.5 <= k53.mean()
+              and "Kept (shortened by level runs): 1 frame(s)" in log, (per, got))
         rc, per, log, _ = run_extract(HERE / "extract_elevation_contours.py", d, ["--level-runs", str(d / "level.json")])
         check("... with level_run_filter.json (no end keys): the level end kept, no level-ends line",
               rc == 0 and per.get(str(t0 + 1800)) == 2448 and "Trimmed (level ends)" not in log, per)

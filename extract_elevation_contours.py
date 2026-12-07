@@ -817,9 +817,11 @@ def level_filter(cfg, columns, rows, keep):
     the line, where the line ran on flat for too short a stretch for the
     151-column fits. A piece is a level run of the end_window-column fits
     (level_run_mask, at least end_min_run kept columns, at least 80% of
-    its columns kept) holding the line's last kept column on that side,
-    after the long runs are dropped. With the widening along the level
-    line, end_min_run 40 takes level ends from about 45 columns. None of the 11 short level pieces of
+    its columns up to the line's end kept) holding the line's last kept
+    column on that side, after the long runs are dropped. With the
+    widening along the level line, end_min_run 40 takes level ends from
+    about 45 columns where they join the line smoothly, about 55 where the
+    line steps to them. None of the 11 short level pieces of
     the 54 hand-traced c2 lines is at an end of its line (all in the
     middle), and on CACO-05 the far (left) end's are where the far beach
     runs nearly level in the picture: so one side only.
@@ -834,11 +836,18 @@ def level_filter(cfg, columns, rows, keep):
             _e_ok, e_runs = level_run_mask(columns, rows, cfg["end_window"], cfg["max_slope"],
                                            cfg["end_min_run"], cfg["tolerance"])
             idx = np.flatnonzero(kept)
-            end = idx[-1] if cfg["end_side"] == "right" else idx[0]
+            right = cfg["end_side"] == "right"
+            end = idx[-1] if right else idx[0]
+            # the line's own columns only: up to its end, not the columns past
+            # it (no signal), where the solver's flat often runs on
+            line = (columns <= columns[end]) if right else (columns >= columns[end])
+            step = float(np.median(np.diff(columns.astype(float)))) if len(columns) > 1 else 1.0
             for a, b, _m in e_runs:
-                run = (columns >= a) & (columns <= b)
+                run = (columns >= a) & (columns <= b) & line
                 mine = run & kept
-                if not run[end] or mine.sum() < cfg["end_min_run"] or mine.sum() < 0.8 * run.sum():
+                # end_min_run is counted in columns, at the median spacing (as level_run_mask's runs are)
+                if (not run[end] or mine.sum() * step < cfg["end_min_run"]
+                        or mine.sum() < 0.8 * run.sum()):
                     continue
                 ok = ok & ~mine
                 end_runs.append((int(columns[mine].min()), int(columns[mine].max()), float(np.mean(rows[mine]))))
