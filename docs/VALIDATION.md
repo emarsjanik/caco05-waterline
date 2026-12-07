@@ -1320,7 +1320,7 @@ column of them. Left in, the padded ends of two lines (10 Sep 16:30 from column 
 2251) are found: level tails by construction.
 
 **Where it acts.** Only on CACO-05 (no `waterline_station.conf`), only when `level_run_filter.json`
-is in the waterline folder (not yet: it is installed after the test below), on both contour runs of the
+is in the waterline folder (installed 7 Dec 2026, after the two runs below), on both contour runs of the
 cron (the station's and the model-only DEM series). The contour file is rebuilt from the whole archive
 every run, so from the first run with the file the maps, the ground file and the whole-archive and
 7-day DEMs leave the level runs out of every c2 line, old ones included; the dated DEMs, change maps
@@ -1373,6 +1373,25 @@ those it keeps. Everything goes to `/tmp/c2level` (last run's results removed fi
   magenta). The hand-traced lines have 11
   such pieces, at -35, -12 ... +6 px from their line: a rule for stray pieces would have to sit well
   beyond 35 px seaward. Not yet decided: the second run shows what the remaining ones are.
+
+**Second run** (CACO-05, 7 Dec 2026, the same lines; with the partial-line floor, #114):
+- The map: 154 lines (174 without the filter, 146 in the first run). 8 frames kept only by the
+  partial-line floor (`Kept (shortened by level runs)`); the coverage skips back to 5, as without the
+  filter. The 20 lines still out: 5 Dec as a whole (tide-direction check, 69%: above) and one staircase.
+- Tide-direction agreement over the judged days 99/117 (84.6%) against 98/118 (83.1%) without the filter
+  (2 Dec 70% -> 75%, 3 Dec 83% -> 92%, 4 Dec 91% -> 86%).
+- The consistency filter: 3 lines dropped (5 without), 23 trimmed (44), 3.7% of the points (5.7%), 0
+  unclear column bins (16).
+- The hand-traced lines: 0 columns dropped; on the 11 Sep detections 17.6 px median error dropped against
+  7.0 px kept, as before.
+- Short level pieces the filter keeps: 47 in 39 lines, only 1 more than 20 px above the rest of its line
+  and 1 standing apart: on their lines, as the hand-traced lines' 11 are, so no rule for stray pieces.
+  Left on the map: gently sloping ends above the band right of centre (not level), and short level ends
+  under about 225 columns (a 151-column fit at the end of a line still takes in the sloping line).
+
+**Switched on** 7 Dec 2026: `level_run_filter.json` in the waterline folder, the candidate settings
+above (`test_level_runs.py` checks it loads and is that candidate). Other stations (with a
+`waterline_station.conf`, e.g. CACO-06) do not use it.
 
 Tests: `test_level_runs.py` (the settings file and its refusals; synthetic lines: a sloping line, a
 level tail, a level piece over open water, a short level stretch, a detector `--step`; the hand-traced
