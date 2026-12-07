@@ -93,7 +93,7 @@ for v in base level; do
     $PY "$B/extract_elevation_contours.py" "$GNSSR" --processed-dir "$O/csv" $qc $extra \
         --timing-mode legacy --output "$O/$v/contours.csv" > "$O/$v/extract.log" 2>&1
     echo "extract: exit $?"
-    grep -E "^(Frames used|Wrote|Trimmed|Skipped \(coverage|Skipped \(mostly|Staircase|Dropped \(no signal)" "$O/$v/extract.log"
+    grep -E "^(Frames used|Wrote|Trimmed|Kept|Skipped|Staircase|Dropped \(no signal)|c2 +20[0-9-]+ |   dropped [0-9]+ point" "$O/$v/extract.log"
     $PY "$B/waterline_consistency.py" "$O/$v/contours.csv" --output "$O/$v/contours_qc.csv" \
         --report "$O/$v/consistency_report.csv" > "$O/$v/consistency.log" 2>&1
     echo "consistency: exit $?; $(grep '^CONSISTENCY ' "$O/$v/consistency.log" | tail -1)"

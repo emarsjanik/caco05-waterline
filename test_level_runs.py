@@ -30,8 +30,11 @@ WHAT.
       - without --level-runs: the contour file and the log the same to the
         byte as main's extractor (git history; skipped without it);
       - with it: a c2 frame's level tail dropped and counted in the log; a
-        c2 frame mostly level then fails --min-coverage; a good c2 frame and
-        a c1 frame with a level tail (the file names c2 only) untouched;
+        c2 frame the filter shortens is then held to --partial-min-coverage
+        (25%), not --min-coverage, if it passed --min-coverage before (one
+        with 41% left kept, one with 18% left not, one under 50% already
+        not); a good c2 frame and a c1 frame with a level tail (the file
+        names c2 only) untouched;
       - a bad settings file: exit 1 saying why, before any frame is read.
 """
 import csv
@@ -247,11 +250,19 @@ def test_extract():
         tail[1900:] = good[1900] + rng.normal(0, 0.2, c.size - 1900)
         sig_tail = np.ones(c.size, int)
         sig_tail[2300:] = 0          # the end of the tail already flagged no-signal: not counted again
-        mostly = good.copy()
+        mostly = good.copy()            # level from 1000: 41% left, kept at the partial floor
         mostly[1000:] = good[1000] + rng.normal(0, 0.2, c.size - 1000)
-        frames = {t0: ("c2", good), t0 + 1800: ("c2", tail), t0 + 3600: ("c2", mostly), t0 + 5400: ("c1", tail)}
+        most = good.copy()              # level from 450: 18% left, under even the partial floor
+        most[450:] = good[450] + rng.normal(0, 0.2, c.size - 450)
+        thin = good.copy()              # under 50% today (no signal to 1300), level from 2200
+        thin[2200:] = good[2200] + rng.normal(0, 0.2, c.size - 2200)
+        sig_thin = np.ones(c.size, int)
+        sig_thin[:1300] = 0
+        frames = {t0: ("c2", good), t0 + 1800: ("c2", tail), t0 + 3600: ("c2", mostly), t0 + 5400: ("c1", tail),
+                  t0 + 7200: ("c2", most), t0 + 9000: ("c2", thin)}
+        sigs = {t0 + 1800: sig_tail, t0 + 9000: sig_thin}
         for ep, (cam, rows) in frames.items():
-            write_frame(d / "processed", ep, cam, rows, sig_tail if ep == t0 + 1800 else None)
+            write_frame(d / "processed", ep, cam, rows, sigs.get(ep))
         tide = ["time,level"] + [f"{datetime.fromtimestamp(t0 - 3600 + k * 600, tz=timezone.utc):%Y-%m-%d %H:%M:%S},"
                                  f"{0.2 + 0.01 * k:.4f}" for k in range(30)]
         (d / "tide.csv").write_text("\n".join(tide) + "\n")
@@ -262,16 +273,18 @@ def test_extract():
         # what the extractor keeps today, column by column (its defaults), and what the filter drops
         today, level_ok = {}, {}
         for ep, (cam, rows) in frames.items():
-            sig = (sig_tail if ep == t0 + 1800 else np.ones(c.size, int)).astype(bool)
+            sig = sigs.get(ep, np.ones(c.size, int)).astype(bool)
             k = sig & X.local_coverage_mask(sig, 120, 0.60)
             if cam == "c2":
                 k &= X.straightness_mask(rows.copy(), 31, 0.05)
             today[str(ep)] = k
             level_ok[str(ep)] = mask(c, rows, settings())[0] if cam == "c2" else np.ones(c.size, bool)
+        thin_id = str(t0 + 9000)
         check("without --level-runs: every frame as the extractor keeps it today (the tail frame's no-signal "
-              "end left out), nothing logged about level runs",
-              rc == 0 and per == {k: int(v.sum()) for k, v in today.items()} and per[str(t0)] == 2448
-              and per[str(t0 + 1800)] < 2300 and "level runs" not in log, (rc, per, log[-600:]))
+              "end left out; the frame without signal to column 1300 under 50%), nothing logged about level runs",
+              rc == 0 and per == {k: int(v.sum()) for k, v in today.items() if k != thin_id}
+              and per[str(t0)] == 2448 and per[str(t0 + 1800)] < 2300 and 0.40 < today[thin_id].mean() < 0.50
+              and "level runs" not in log, (rc, per, log[-600:]))
         try:
             old = subprocess.run(["git", "-C", str(HERE), "show", f"{BASE_COMMIT}:extract_elevation_contours.py"],
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
@@ -304,20 +317,35 @@ def test_extract():
               "kept today less the level run, exactly",
               1888 <= first <= 1900 and not level_ok[tail_id][first:].any()
               and per.get(tail_id) == int((today[tail_id] & level_ok[tail_id]).sum()), (per.get(tail_id), first))
-        check("... the c2 frame level from column 1000 then fails --min-coverage (59% of it level)",
-              str(t0 + 3600) not in per and "Skipped (coverage < 50%)" in log, (per, log[-600:]))
-        n_trim = sum(int((today[k] & ~level_ok[k]).sum()) for k in (tail_id, str(t0 + 3600)))
-        want = (f"Trimmed (level runs)     : {n_trim} column(s) in 2 frame(s) of c2 -- 150+ columns flatter than "
-                f"0.08 rows per column (151-column fits; --level-runs {d / 'level.json'}), where the line ran on flat")
-        got = [ln for ln in log.splitlines() if ln.startswith("Trimmed (level runs)")]
-        check("... the log counts the columns trimmed (not those already left out as no-signal) and the frames",
-              got == [want] and n_trim < int((~level_ok[tail_id]).sum()) + int((~level_ok[str(t0 + 3600)]).sum()),
-              (got, want))
+        m_id, most_id = str(t0 + 3600), str(t0 + 7200)
+        kept_m = int((today[m_id] & level_ok[m_id]).sum())
+        check("... the c2 frame level from column 1000 (41% left once shortened) is kept, held to the "
+              "partial-line floor (25%): its points the columns before the level run, exactly",
+              per.get(m_id) == kept_m and 0.25 <= kept_m / c.size < 0.5, (per.get(m_id), kept_m))
+        check("... the frame level from column 450 (18% left) fails even that floor; the frame under 50% "
+              "today stays out, though what the filter leaves (37%) is over 25%",
+              most_id not in per and thin_id not in per
+              and 0.25 < (today[thin_id] & level_ok[thin_id]).mean() < 0.5
+              and "Skipped (coverage < 50%): 2 frame(s)" in log, (per, log[-900:]))
+        ids4 = (tail_id, m_id, most_id, thin_id)
+        n_trim = sum(int((today[k] & ~level_ok[k]).sum()) for k in ids4)
+        want = [f"Trimmed (level runs)     : {n_trim} column(s) in 4 frame(s) of c2 -- 150+ columns flatter than "
+                f"0.08 rows per column (151-column fits; --level-runs {d / 'level.json'}), where the line ran on flat",
+                "Kept (shortened by level runs): 1 frame(s) under 50% coverage once their level runs were dropped, "
+                "held to 25% as a partial line is"]
+        got = [ln for ln in log.splitlines() if ln.startswith(("Trimmed (level runs)", "Kept (shortened"))]
+        check("... the log counts the columns trimmed (not those already left out as no-signal), the frames, "
+              "and the one frame kept at the partial floor",
+              got == want and n_trim < sum(int((~level_ok[k]).sum()) for k in ids4), (got, want))
         rc, per, log, _ = run_extract(HERE / "extract_elevation_contours.py", d,
                                       ["--level-runs", str(d / "level.json"), "--include-no-signal"])
         check("with --include-no-signal: a NOTE that it is not applied, every frame whole",
               rc == 0 and "NOTE: --level-runs " in log and "not applied with --include-no-signal" in log
               and per == {k: 2448 for k in ids}, (per, log[-400:]))
+        rc, per, log, _ = run_extract(HERE / "extract_elevation_contours.py", d,
+                                      ["--level-runs", str(d / "level.json"), "--partial-min-coverage", "0.45"])
+        check("--partial-min-coverage 0.45: the frame with 41% left once shortened is out too",
+              rc == 0 and m_id not in per and tail_id in per, per)
 
         (d / "bad.json").write_text('{"cameras": ["c2"]}')
         rc, per, log, _ = run_extract(HERE / "extract_elevation_contours.py", d, ["--level-runs", str(d / "bad.json")])

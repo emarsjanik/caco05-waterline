@@ -1070,8 +1070,9 @@ def main():
                              "running nearly level across the picture, where the detector lost the "
                              "water's edge and ran on flat (level_run_mask). FILE is JSON: "
                              '{"cameras": ["c2"], "window": 151, "max_slope": 0.08, "min_run": 150, '
-                             '"tolerance": 3.0}. The rest of the line is kept, and the frame is then held '
-                             "to --min-coverage as always. Off by default (the cron gives it on CACO-05 "
+                             '"tolerance": 3.0}. The rest of the line is kept; a line it shortens that passed '
+                             "--min-coverage before is then held to --partial-min-coverage (what is left is the "
+                             "line without its flat pieces), every other frame to --min-coverage as always. Off by default (the cron gives it on CACO-05 "
                              "when level_run_filter.json is there). Not applied with --include-no-signal.")
     parser.add_argument("--include-no-signal", action="store_true",
                         help="Keep columns the detector flagged Has_Signal=0. By default they "
@@ -1282,6 +1283,7 @@ def main():
     cliff_trimmed = 0
     level_trimmed = 0
     level_frames = 0
+    level_floor_kept = 0
 
     for path in shoreline_files:
         epoch = extract_epoch_from_filename(path.name)
@@ -1361,6 +1363,11 @@ def main():
 
             # Level runs (--level-runs): judged, like straightness, on the
             # full row series, and folded into `keep` before the subset.
+            # A line they shorten that was long enough before is then held
+            # to the partial-line floor: what is left is the line without
+            # its flat pieces, and on CACO-05 (Nov-Dec 2026) those pieces
+            # were what held good half-width lines over --min-coverage.
+            level_shortened = False
             if level_cfg is not None and camera in level_cfg["cameras"]:
                 level_ok, _runs = level_run_mask(columns, rows_full_for_straightness, level_cfg["window"],
                                                  level_cfg["max_slope"], level_cfg["min_run"],
@@ -1369,6 +1376,7 @@ def main():
                 if n_level:
                     level_trimmed += n_level
                     level_frames += 1
+                    level_shortened = int(keep.sum()) / max(total_columns, 1) >= args.min_coverage
                 keep = keep & level_ok
 
             columns, rows, sharpness = columns[keep], rows[keep], sharpness[keep]
@@ -1392,8 +1400,12 @@ def main():
                     col_has_signal = col_has_signal[run_keep]
 
             coverage = len(columns) / max(total_columns, 1)
-            # a partial line is never held to more than --min-coverage
-            floor = min(args.partial_min_coverage, args.min_coverage) if partial_line else args.min_coverage
+            # a partial line is never held to more than --min-coverage, nor
+            # is a line the level runs shortened (above)
+            floor = (min(args.partial_min_coverage, args.min_coverage) if partial_line or level_shortened
+                     else args.min_coverage)
+            if level_shortened and not partial_line and floor <= coverage < args.min_coverage:
+                level_floor_kept += 1
             if floor > 0.0 and coverage < floor:
                 skipped_low_coverage += 1
                 low_coverage_detail.append((path.stem, coverage, len(columns), total_columns))
@@ -1657,6 +1669,9 @@ def main():
                   f"{'/'.join(level_cfg['cameras'])} -- {level_cfg['min_run']}+ columns flatter than "
                   f"{level_cfg['max_slope']:g} rows per column ({level_cfg['window']}-column fits; "
                   f"--level-runs {args.level_runs}), where the line ran on flat")
+            print(f"Kept (shortened by level runs): {level_floor_kept} frame(s) under "
+                  f"{100*args.min_coverage:.0f}% coverage once their level runs were dropped, held to "
+                  f"{100*min(args.partial_min_coverage, args.min_coverage):.0f}% as a partial line is")
         if skipped_staircase or cliff_trimmed:
             print(f"Staircase lines          : {skipped_staircase} frame(s) skipped, {cliff_trimmed} "
                   f"column(s) trimmed -- jumps over {args.cliff_px:g} px within "
