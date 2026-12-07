@@ -742,6 +742,8 @@ def straightness_mask(rows, window, min_residual):
 # The level-run filter (--level-runs FILE). Its settings and their limits;
 # docs/VALIDATION.md 2.14.
 LEVEL_RUN_KEYS = {"cameras", "window", "max_slope", "min_run", "tolerance"}
+# The optional level-END rule: all three or none.
+LEVEL_END_KEYS = {"end_side", "end_window", "end_min_run"}
 
 
 def load_level_runs(path):
@@ -753,15 +755,21 @@ def load_level_runs(path):
     max_slope  a fit flatter than this, in pixel rows per column, is "level" (0 < max_slope < 1)
     min_run    level fits in a row, in columns, before a stretch is dropped (>= 20)
     tolerance  pixel rows: how far a dropped stretch reaches out along its level line (0-20)
-    Raises ValueError with the reason.
+and, optionally, all three of (the level-end rule, level_filter):
+    end_side     "right" or "left": the end of the line it looks at (c2's near end is the right)
+    end_window   columns in each local slope fit there (odd, 11-201)
+    end_min_run  kept columns a level end needs to be dropped (20-1000)
+Raises ValueError with the reason.
     """
     with open(path) as fh:
         try:
             cfg = json.load(fh)
         except ValueError as exc:
             raise ValueError(f"not JSON ({exc})")
-    if not isinstance(cfg, dict) or set(cfg) != LEVEL_RUN_KEYS:
-        raise ValueError(f"needs exactly the keys {sorted(LEVEL_RUN_KEYS)}")
+    if (not isinstance(cfg, dict) or not LEVEL_RUN_KEYS <= set(cfg)
+            or set(cfg) - LEVEL_RUN_KEYS not in (set(), LEVEL_END_KEYS)):
+        raise ValueError(f"needs exactly the keys {sorted(LEVEL_RUN_KEYS)}, and optionally all of "
+                         f"{sorted(LEVEL_END_KEYS)}")
     cams = cfg["cameras"]
     if (not isinstance(cams, list) or not cams or any(c not in ("c1", "c2") for c in cams)
             or len(set(cams)) != len(cams)):
@@ -781,9 +789,69 @@ def load_level_runs(path):
     max_slope = float(number("max_slope", 0.0, 1.0))
     if max_slope <= 0.0 or max_slope >= 1.0:
         raise ValueError(f"max_slope {max_slope}: must be above 0 and below 1")
-    return {"cameras": list(cams), "window": window, "max_slope": max_slope,
-            "min_run": number("min_run", 20, 100000, integer=True),
-            "tolerance": float(number("tolerance", 0.0, 20.0))}
+    out = {"cameras": list(cams), "window": window, "max_slope": max_slope,
+           "min_run": number("min_run", 20, 100000, integer=True),
+           "tolerance": float(number("tolerance", 0.0, 20.0))}
+    if "end_side" in cfg:
+        if cfg["end_side"] not in ("right", "left"):
+            raise ValueError(f"end_side {cfg['end_side']!r}: \"right\" or \"left\"")
+        end_window = number("end_window", 11, 201, integer=True)
+        if end_window % 2 == 0:
+            raise ValueError(f"end_window {end_window}: must be odd")
+        out.update(end_side=cfg["end_side"], end_window=end_window,
+                   end_min_run=number("end_min_run", 20, 1000, integer=True))
+    return out
+
+
+def level_filter(cfg, columns, rows, keep):
+    """
+    The --level-runs filter on one line: (ok, long_ok, runs, end_runs). ok
+    is True for the columns to keep; long_ok the same for the long level
+    runs alone (level_run_mask), runs those runs and end_runs the level
+    ENDS (first, last, mean row) dropped as well.
+
+    The level-end rule (settings end_side/end_window/end_min_run, off
+    without them) takes the short level piece that the long runs leave at
+    one end of the line: on c2 (CACO-05, 23 Nov-6 Dec 2026) 18 of 199 lines
+    ended with one at the near (right) end, 62-172 columns, up to 22 px off
+    the line, where the line ran on flat for too short a stretch for the
+    151-column fits. A piece is a level run of the end_window-column fits
+    (level_run_mask, at least end_min_run kept columns, at least 80% of
+    its columns up to the line's end kept) holding the line's last kept
+    column on that side, after the long runs are dropped. With the
+    widening along the level line, end_min_run 40 takes level ends from
+    about 45 columns where they join the line smoothly, about 55 where the
+    line steps to them. None of the 11 short level pieces of
+    the 54 hand-traced c2 lines is at an end of its line (all in the
+    middle), and on CACO-05 the far (left) end's are where the far beach
+    runs nearly level in the picture: so one side only.
+    """
+    columns = np.asarray(columns)
+    long_ok, runs = level_run_mask(columns, rows, cfg["window"], cfg["max_slope"], cfg["min_run"], cfg["tolerance"])
+    ok = long_ok.copy()
+    end_runs = []
+    if cfg.get("end_side"):
+        kept = np.asarray(keep, dtype=bool) & ok
+        if kept.any():
+            _e_ok, e_runs = level_run_mask(columns, rows, cfg["end_window"], cfg["max_slope"],
+                                           cfg["end_min_run"], cfg["tolerance"])
+            idx = np.flatnonzero(kept)
+            right = cfg["end_side"] == "right"
+            end = idx[-1] if right else idx[0]
+            # the line's own columns only: up to its end, not the columns past
+            # it (no signal), where the solver's flat often runs on
+            line = (columns <= columns[end]) if right else (columns >= columns[end])
+            step = float(np.median(np.diff(columns.astype(float)))) if len(columns) > 1 else 1.0
+            for a, b, _m in e_runs:
+                run = (columns >= a) & (columns <= b) & line
+                mine = run & kept
+                # end_min_run is counted in columns, at the median spacing (as level_run_mask's runs are)
+                if (not run[end] or mine.sum() * step < cfg["end_min_run"]
+                        or mine.sum() < 0.8 * run.sum()):
+                    continue
+                ok = ok & ~mine
+                end_runs.append((int(columns[mine].min()), int(columns[mine].max()), float(np.mean(rows[mine]))))
+    return ok, long_ok, runs, end_runs
 
 
 def level_run_mask(columns, rows, window, max_slope, min_run, tolerance):
@@ -1303,6 +1371,8 @@ def main():
     level_trimmed = 0
     level_frames = 0
     level_floor_stems = set()
+    end_trimmed = 0
+    end_frames = 0
 
     for path in shoreline_files:
         epoch = extract_epoch_from_filename(path.name)
@@ -1390,13 +1460,17 @@ def main():
             # below: the staircase check, then --min-coverage.
             level_shortened = False
             if level_cfg is not None and camera in level_cfg["cameras"]:
-                level_ok, _runs = level_run_mask(columns, rows_full_for_straightness, level_cfg["window"],
-                                                 level_cfg["max_slope"], level_cfg["min_run"],
-                                                 level_cfg["tolerance"])
-                n_level = int((keep & ~level_ok).sum())
-                if n_level:
-                    level_trimmed += n_level
+                level_ok, long_ok, _runs, end_runs = level_filter(level_cfg, columns, rows_full_for_straightness,
+                                                                  keep)
+                n_long = int((keep & ~long_ok).sum())
+                n_end = int((keep & long_ok & ~level_ok).sum())
+                if n_long:
+                    level_trimmed += n_long
                     level_frames += 1
+                if n_end:
+                    end_trimmed += n_end
+                    end_frames += 1
+                if n_long or n_end:
                     level_shortened = used_without_level(columns[keep], rows[keep], total_columns, args)
                 keep = keep & level_ok
 
@@ -1690,6 +1764,11 @@ def main():
                   f"{'/'.join(level_cfg['cameras'])} -- {level_cfg['min_run']}+ columns flatter than "
                   f"{level_cfg['max_slope']:g} rows per column ({level_cfg['window']}-column fits; "
                   f"--level-runs {args.level_runs}), where the line ran on flat")
+            if level_cfg.get("end_side"):
+                print(f"Trimmed (level ends)     : {end_trimmed} column(s) in {end_frames} frame(s) -- a level "
+                      f"piece of {level_cfg['end_min_run']}+ kept columns at the {level_cfg['end_side']} end of "
+                      f"the line ({level_cfg['end_window']}-column fits flatter than {level_cfg['max_slope']:g}), "
+                      f"too short for the long runs")
             level_floor_kept = len(level_floor_stems & {r[0] for r in output_rows})
             print(f"Kept (shortened by level runs): {level_floor_kept} frame(s) under "
                   f"{100*args.min_coverage:.0f}% coverage once their level runs were dropped, held to "
