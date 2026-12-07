@@ -1082,10 +1082,13 @@ else
         fi
 
         for cam in $CAMS; do
+            # Both maps draw the lines only (--no-bands): a week now holds 150+
+            # lines (on CACO-05), which show their own spread; the shaded bands
+            # only hid the photo behind them.
             # Rolling week -- the diagnostic view.
             python3 "$BASE/daily_elevation_map.py" "$MAP_CONTOURS" "$ARCHIVE_IMG" "$cam" \
                 "$BASE/elevation_map_${cam}_${MAP_WEEK_DAYS}day.png" \
-                --days "$MAP_WEEK_DAYS" >> "$LOG" 2>&1
+                --days "$MAP_WEEK_DAYS" --no-bands >> "$LOG" 2>&1
             if [ $? -eq 0 ]; then
                 log "map written: elevation_map_${cam}_${MAP_WEEK_DAYS}day.png"
             else
@@ -1096,7 +1099,7 @@ else
             python3 "$BASE/daily_elevation_map.py" "$MAP_CONTOURS" "$ARCHIVE_IMG" "$cam" \
                 "$BASE/elevation_map_${cam}_${MAP_MONTH_DAYS}day.png" \
                 --days "$MAP_MONTH_DAYS" \
-                --max-lines "$MAP_MONTH_MAX_LINES" >> "$LOG" 2>&1
+                --max-lines "$MAP_MONTH_MAX_LINES" --no-bands >> "$LOG" 2>&1
             if [ $? -eq 0 ]; then
                 log "map written: elevation_map_${cam}_${MAP_MONTH_DAYS}day.png"
             else
