@@ -23,7 +23,9 @@
 # A few minutes. The summary is /tmp/c2level/SUMMARY.txt.
 #
 # FROM/TO: the UTC days (YYYY-MM-DD, both included; default the 14 days
-# before today). SETTINGS: another settings file to try.
+# before today). SETTINGS: another settings file to try, e.g. the level-end
+# rule (docs/VALIDATION.md 2.14):
+#     SETTINGS=$PWD/diagnostics/c2_nearfield/level_run_filter_ends.json nohup bash diagnostics/c2_nearfield/level_runs_test.sh > /tmp/c2level_run.log 2>&1 &
 set -u
 B=${B:-/mnt/I2Rgus_Data/waterline}
 D=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)

@@ -1390,8 +1390,29 @@ those it keeps. Everything goes to `/tmp/c2level` (last run's results removed fi
   under about 225 columns (a 151-column fit at the end of a line still takes in the sloping line).
 
 **Switched on** 7 Dec 2026: `level_run_filter.json` in the waterline folder, the candidate settings
-above (`test_level_runs.py` checks it loads and is that candidate). Other stations (with a
+above (`test_level_runs.py` checks it loads and is one of the candidates). Other stations (with a
 `waterline_station.conf`, e.g. CACO-06) do not use it.
+
+**The level-end rule (built 7 Dec 2026; off until tested).** On the first map with the filter on (28 Nov-
+4 Dec, 144 lines) short level ends were left at the near (right) end of some lines. `short_pieces.csv`
+of the second run: 18 of the 199 lines ended with a level piece on the right, 62-172 columns, 0-22 px
+above the rest of the line; 12 had one at the far (left) end, at column 0 (55-83 columns, rows 130-170,
+-5 to +14 px: where the far beach runs nearly level in the picture); 17 in the middle, on their lines. None
+of the 11 short level pieces of the 54 hand-traced lines is at an end (all in the middle). So, optional
+in the settings file (all three keys or none), `end_side` "right", `end_window` 31, `end_min_run` 40:
+after the long runs, a level run of the 31-column fits holding the line's last kept column on that side,
+with at least 40 kept columns (80% of the run kept), is dropped too (`level_filter`; with the widening
+along the level line, level ends from about 45 columns). The log has a `Trimmed (level ends)` line; a
+line it shortens counts for the partial-line floor as with the long runs. The candidate is
+`diagnostics/c2_nearfield/level_run_filter_ends.json`; the hand-traced lines lose nothing with it. To
+test it read-only on CACO-05:
+
+    SETTINGS=$PWD/diagnostics/c2_nearfield/level_run_filter_ends.json nohup bash diagnostics/c2_nearfield/level_runs_test.sh > /tmp/c2level_run.log 2>&1 &
+
+and to switch it on, `level_run_filter.json` becomes that candidate. Tests: `test_level_runs.py`
+(`test_ends`: the keys and their refusals; a level end on the right dropped, on the left, in the middle,
+under ~45 columns or under 80% kept not; one before columns not kept; the hand-traced lines; extract end
+to end with its own log line).
 
 Tests: `test_level_runs.py` (the settings file and its refusals; synthetic lines: a sloping line, a
 level tail, a level piece over open water, a short level stretch, a detector `--step`; the hand-traced

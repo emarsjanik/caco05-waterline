@@ -53,8 +53,11 @@ def kept_today(cols, rows, sig):
     return keep
 
 
-def level(cfg, cols, rows):
-    return X.level_run_mask(cols, rows, cfg["window"], cfg["max_slope"], cfg["min_run"], cfg["tolerance"])
+def level(cfg, cols, rows, keep=None):
+    """The filter as the extractor applies it (level_filter): (ok, long runs, level ends)."""
+    keep = np.ones(len(cols), bool) if keep is None else keep
+    ok, _long_ok, runs, ends = X.level_filter(cfg, cols, rows, keep)
+    return ok, runs, ends
 
 
 def short_pieces(cfg, cols, rows, kept):
@@ -115,19 +118,20 @@ def main():
         if len(cols) == 0:
             continue
         before = kept_today(cols, rows, sig)
-        ok, runs = level(cfg, cols, rows)
+        ok, runs, ends = level(cfg, cols, rows, before)
         drop = before & ~ok
         partial = X.is_partial_line(f)
         floor = min(PARTIAL_MIN_COVERAGE, MIN_COVERAGE) if partial else MIN_COVERAGE
         cov_b, cov_a = before.sum() / len(cols), (before & ok).sum() / len(cols)
         # shortened by the filter after passing today: held to the partial-line floor
         floor_a = min(PARTIAL_MIN_COVERAGE, MIN_COVERAGE) if drop.any() and cov_b >= MIN_COVERAGE else floor
-        where = "; ".join(f"{a}-{b} at row {m:.0f} ({100 * sig[(cols >= a) & (cols <= b)].mean():.0f}% Has_Signal)"
-                          for a, b, m in runs)
+        where = "; ".join([f"{a}-{b} at row {m:.0f} ({100 * sig[(cols >= a) & (cols <= b)].mean():.0f}% Has_Signal)"
+                           for a, b, m in runs] + [f"end {a}-{b} at row {m:.0f}" for a, b, m in ends])
         table.append(dict(stem=stem, columns=len(cols), kept_today=int(before.sum()), dropped=int(drop.sum()),
                           kept_after=int((before & ok).sum()), coverage_today=round(cov_b, 3),
                           coverage_after=round(cov_a, 3), partial=int(partial),
                           used_today=int(cov_b >= floor), used_after=int(cov_a >= floor_a), level_runs=where,
+                          level_ends=len(ends),
                           _data=(cols, rows, before, ok)))
     with open(os.path.join(out_dir, "frames.csv"), "w", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=[k for k in table[0] if not k.startswith("_")] if table else ["stem"])
@@ -140,9 +144,12 @@ def main():
     lost = [t for t in used_b if not t["used_after"]]
     print(f"c2 lines in the range: {len(table)}; passing the coverage test today: {len(used_b)} "
           f"(approximate: the extractor's own counts are above)")
-    print(f"  with a level run dropped: {len(hit)} line(s), {sum(t['dropped'] for t in hit)} column(s) "
+    print(f"  with a level run (or end) dropped: {len(hit)} line(s), {sum(t['dropped'] for t in hit)} column(s) "
           f"(of {sum(t['kept_today'] for t in used_b)} kept today)")
     print(f"  of those, then under the coverage floor and left out: {len(lost)}")
+    if cfg.get("end_side"):
+        ended = [t for t in used_b if t["level_ends"]]
+        print(f"  with a level end dropped ({cfg['end_side']} end): {len(ended)} line(s)")
     right = sum(int(((t['_data'][0] >= 0.7 * t['columns']) & t['_data'][2] & ~t['_data'][3]).sum()) for t in hit)
     print(f"  dropped columns in the right (near) 30% of the picture: {right}")
 
@@ -209,7 +216,7 @@ def main():
             a += 1
         while b - 1 > 0 and r[b - 1] == r[-1]:
             b -= 1
-        ok, _ = level(cfg, c[a:b + 1], r[a:b + 1])
+        ok, _runs, _ends = level(cfg, c[a:b + 1], r[a:b + 1])
         lost_gt += int((~ok).sum())
         sp = short_pieces(cfg, c[a:b + 1], r[a:b + 1], np.ones(b + 1 - a, bool))
         gt_short += len(sp)
@@ -225,7 +232,7 @@ def main():
         n_det += 1
         cols, rows, _s, sig = X.load_shoreline_csv(det)
         before = kept_today(cols, rows, sig)
-        ok, _ = level(cfg, cols, rows)
+        ok, _runs, _ends = level(cfg, cols, rows, before)
         with open(g) as fh:
             truth = {int(x["Column"]): float(x["Row"]) for x in csv.DictReader(fh)}
         err = np.array([abs(rr - truth.get(int(cc), np.nan)) for cc, rr in zip(cols, rows)])

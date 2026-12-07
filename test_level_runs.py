@@ -54,6 +54,7 @@ import numpy as np                          # noqa: E402
 import extract_elevation_contours as X     # noqa: E402
 
 CANDIDATE = HERE / "diagnostics" / "c2_nearfield" / "level_run_filter.json"
+CANDIDATE_ENDS = HERE / "diagnostics" / "c2_nearfield" / "level_run_filter_ends.json"
 BASE_COMMIT = "0f18249"     # main before the filter
 failures = []
 
@@ -418,8 +419,112 @@ def test_station_file():
     except ValueError as exc:
         cfg, ok = str(exc), False
     check("it loads (a bad file would stop the cron's contour step)", ok, cfg)
-    check("it is the candidate the read-only test on CACO-05 ran (diagnostics/c2_nearfield/level_run_filter.json)",
-          ok and cfg == settings(), (cfg, settings()))
+    cands = {c.name: X.load_level_runs(str(c)) for c in (CANDIDATE, CANDIDATE_ENDS)}
+    check("it is one of the candidates the read-only test on CACO-05 ran (diagnostics/c2_nearfield/"
+          "level_run_filter.json, or level_run_filter_ends.json with the level-end rule)",
+          ok and cfg in cands.values(), (cfg, cands))
+
+
+def test_ends():
+    print("the level-end rule (end_side, end_window, end_min_run; level_filter)")
+    ends = X.load_level_runs(str(CANDIDATE_ENDS))
+    check("the ends candidate loads: the long-run settings of level_run_filter.json, plus the right end, "
+          "31-column fits, 40 kept columns",
+          ends == dict(settings(), end_side="right", end_window=31, end_min_run=40), ends)
+    good = json.loads(CANDIDATE_ENDS.read_text())
+    bad = [("two of the three end keys", {k: v for k, v in good.items() if k != "end_min_run"}, "optionally all of"),
+           ("an unknown end side", dict(good, end_side="near"), '"right" or "left"'),
+           ("an even end window", dict(good, end_window=30), "must be odd"),
+           ("an end window too small", dict(good, end_window=9), "must be 11-201"),
+           ("an end run too short", dict(good, end_min_run=10), "must be 20-1000")]
+    with tempfile.TemporaryDirectory() as d:
+        for what, obj, why in bad:
+            p = os.path.join(d, "s.json")
+            with open(p, "w") as fh:
+                json.dump(obj, fh)
+            try:
+                X.load_level_runs(p)
+                got = "loaded"
+            except ValueError as exc:
+                got = str(exc)
+            check(f"refused, saying why: {what}", why in got, got)
+
+    rng = np.random.default_rng(4)
+    c = np.arange(2448)
+    good_line = 160 + 0.3 * c + rng.normal(0, 0.4, c.size)
+    allk = np.ones(c.size, bool)
+
+    def run(rows, cfg=ends, keep=allk):
+        return X.level_filter(cfg, c, rows, keep)
+    ok, long_ok, runs, e = run(good_line)
+    check("a sloping line: nothing dropped", ok.all() and not runs and not e, e)
+    end = good_line.copy()
+    end[2348:] = end[2348] + rng.normal(0, 0.2, 100)
+    ok, long_ok, runs, e = run(end)
+    check("a 100-column level end on the right (too short for the long runs): dropped, from within 12 columns "
+          "of where it starts, as a level end",
+          long_ok.all() and not runs and len(e) == 1 and 2336 <= e[0][0] <= 2348 and e[0][1] == 2447
+          and not ok[2348:].any() and ok[:e[0][0]].all(), (runs, e))
+    ok, long_ok, runs, e = run(end, cfg=settings())
+    check("... kept without the end keys (level_filter is then level_run_mask)", ok.all() and not e, e)
+    left = good_line.copy()
+    left[:100] = left[100] + rng.normal(0, 0.2, 100)
+    mid = good_line.copy()
+    mid[1200:1300] = mid[1200] + rng.normal(0, 0.2, 100)
+    check("a 100-column level end on the LEFT, and a 100-column level stretch in the middle: kept (end_side "
+          "right)", run(left)[0].all() and run(mid)[0].all(), (run(left)[3], run(mid)[3]))
+    k = allk.copy()
+    k[2200:] = False
+    e2 = good_line.copy()
+    e2[2100:2200] = e2[2100] + rng.normal(0, 0.2, 100)
+    ok, _l, _r, e = run(e2, keep=k)
+    check("a level end just before columns not kept (no signal to the edge): the line's end, dropped",
+          len(e) == 1 and e[0][1] == 2199 and not ok[2110:2200].any(), e)
+    k = allk.copy()
+    k[2360:2447:2] = False
+    ok, _l, _r, e = run(end, keep=k)
+    check("a level end only half of whose columns are kept: not dropped (under 80% kept)", not e, e)
+    short = good_line.copy()
+    short[2413:] = short[2413] + rng.normal(0, 0.2, 35)
+    check("a 35-column level end (under end_min_run; the rule takes level ends from about 45 columns): kept",
+          run(short)[0].all(), run(short)[3])
+    lost, files = 0, sorted(glob.glob(str(HERE / "ground_truth" / "*.c2.*.csv")))
+    for f in files:
+        with open(f) as fh:
+            rd = list(csv.DictReader(fh))
+        cols = np.array([int(r["Column"]) for r in rd])
+        rows = np.array([float(r["Row"]) for r in rd])
+        a, b = unpadded(rows)
+        okg = X.level_filter(ends, cols[a:b], rows[a:b], np.ones(b - a, bool))[0]
+        lost += int((~okg).sum())
+    check(f"the {len(files)} hand-traced c2 lines (padded ends left out): not one column dropped with the ends "
+          f"candidate", len(files) == 54 and lost == 0, lost)
+
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d)
+        (d / "processed").mkdir()
+        t0 = 1796040000
+        frames = {t0: good_line, t0 + 1800: end, t0 + 3600: left}
+        for ep, rows in frames.items():
+            write_frame(d / "processed", ep, "c2", rows)
+        tide = ["time,level"] + [f"{datetime.fromtimestamp(t0 - 3600 + k * 600, tz=timezone.utc):%Y-%m-%d %H:%M:%S},"
+                                 f"{0.2 + 0.01 * k:.4f}" for k in range(30)]
+        (d / "tide.csv").write_text("\n".join(tide) + "\n")
+        (d / "ends.json").write_text(CANDIDATE_ENDS.read_text())
+        (d / "level.json").write_text(CANDIDATE.read_text())
+        rc, per, log, _ = run_extract(HERE / "extract_elevation_contours.py", d, ["--level-runs", str(d / "ends.json")])
+        n_end = int((~run(end)[0]).sum())
+        want = (f"Trimmed (level ends)     : {n_end} column(s) in 1 frame(s) -- a level piece of 40+ kept columns "
+                f"at the right end of the line (31-column fits flatter than 0.08), too short for the long runs")
+        got = [ln for ln in log.splitlines() if ln.startswith(("Trimmed (level", "Kept (shortened"))]
+        check("extract with the ends candidate: the level end dropped (its points exactly), the left-end and the "
+              "good frame whole; the log counts it apart from the long runs",
+              rc == 0 and per.get(str(t0 + 1800)) == 2448 - n_end and per.get(str(t0)) == 2448
+              and per.get(str(t0 + 3600)) == 2448 and want in got
+              and any(g.startswith("Trimmed (level runs)     : 0 column(s) in 0 frame(s)") for g in got), (per, got))
+        rc, per, log, _ = run_extract(HERE / "extract_elevation_contours.py", d, ["--level-runs", str(d / "level.json")])
+        check("... with level_run_filter.json (no end keys): the level end kept, no level-ends line",
+              rc == 0 and per.get(str(t0 + 1800)) == 2448 and "Trimmed (level ends)" not in log, per)
 
 
 def main():
@@ -428,6 +533,7 @@ def main():
     test_mask()
     test_ground_truth()
     test_extract()
+    test_ends()
     if failures:
         print(f"\n{len(failures)} FAILED:")
         for f in failures:
