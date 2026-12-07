@@ -482,6 +482,11 @@ def main():
                         help="Line width. Default scales with how many lines are drawn, so a "
                              "week's worth stays legible.")
     parser.add_argument("--fill-alpha", type=float, default=0.30)
+    parser.add_argument("--no-bands", action="store_true",
+                        help="Draw the lines only, no shaded bands (the 16-84%% spread of the 3+ "
+                             "lines that agree per elevation). The cron's 7- and 30-day maps use it: "
+                             "with 150+ lines a week the lines themselves show the spread, and the "
+                             "bands only hid the photo.")
     parser.add_argument("--colormap", default="turbo")
     parser.add_argument("--dpi", type=int, default=130)
     args = parser.parse_args()
@@ -676,7 +681,7 @@ def main():
         bin_elev = float(np.mean([frames[k]["elevation"] for k in keys]))
         colour = colormap(norm(bin_elev))
 
-        if len(keys) >= 3:
+        if len(keys) >= 3 and not args.no_bands:
             stack = np.vstack([resampled[k] for k in keys])
             lo, hi, valid = agreeing_band(stack, rows_per_m=rows_per_m)
             if valid.any():
@@ -702,7 +707,7 @@ def main():
         f"{elevations.min():+.2f} to {elevations.max():+.2f} m NAVD88 "
         f"({elev_short})\n"
         f"background: {bg_day} {bg_capture[11:16]} UTC   |   "
-        + band_note(filled_bins, len(dates_used)),
+        + band_note(filled_bins, len(dates_used), drawn=not args.no_bands),
         fontsize=12)        # ~12 px tall when the email shrinks the map to 1400 px
 
     scalar_map = matplotlib.cm.ScalarMappable(cmap=colormap, norm=norm)
@@ -722,8 +727,11 @@ def main():
     print(f"Waterlines drawn  : {len(resampled)}")
     print(f"Elevation range   : {elevations.min():+.3f} to {elevations.max():+.3f} m NAVD88 "
           f"({elev_what})")
-    print(f"Elevation bins    : {len(bins)}  ({filled_bins} had 3+ agreeing lines somewhere and "
-          f"were filled)")
+    if args.no_bands:
+        print(f"Elevation bins    : {len(bins)}  (no shaded bands: --no-bands)")
+    else:
+        print(f"Elevation bins    : {len(bins)}  ({filled_bins} had 3+ agreeing lines somewhere and "
+              f"were filled)")
     if bg_score is not None:
         print(f"Background image  : {bg_path.name}")
         print(f"                    {bg_capture} UTC, in-crop contrast {bg_score:.1f} "
@@ -740,6 +748,8 @@ def main():
 
     occupancy = sorted((len(v) for v in bins.values()), reverse=True)
     print(f"Lines per bin     : {occupancy}")
+    if args.no_bands:
+        return
     print()
     if len(dates_used) == 1:
         print("Reminder: filled band = 16-84% spread of the same-elevation lines that agree,")
@@ -761,8 +771,10 @@ def main():
         print("whose captures span both a rising and a falling tide.")
 
 
-def band_note(filled_bins, n_days):
+def band_note(filled_bins, n_days, drawn=True):
     """The title's second part about the shaded bands: what they are, or that there are none."""
+    if not drawn:
+        return "lines only (no shaded bands)"
     if filled_bins == 0:
         return "no shaded bands: no elevation had 3 or more lines that agree"
     if n_days == 1:
@@ -790,7 +802,8 @@ def band_self_test():
       5. three columns where only two of eight lines reach: bridged, no
          notch;
       6. the title: with no band drawn it says "no shaded bands", never
-         "shaded bands = ..." (the weekly c2 map of 23-29 Nov 2026 did).
+         "shaded bands = ..." (the weekly c2 map of 23-29 Nov 2026 did);
+         with --no-bands, "lines only (no shaded bands)".
     Returns 0 if all pass, 1 otherwise.
     """
     rng = np.random.default_rng(1)
@@ -848,7 +861,8 @@ def band_self_test():
 
     # 6. the title: no band drawn -> it says so, never "shaded bands = ..."
     if not (band_note(0, 7).startswith("no shaded bands") and band_note(0, 1).startswith("no shaded bands")
-            and band_note(3, 1).startswith("shaded bands = ") and "over 7 days" in band_note(3, 7)):
+            and band_note(3, 1).startswith("shaded bands = ") and "over 7 days" in band_note(3, 7)
+            and band_note(3, 7, drawn=False) == band_note(0, 1, drawn=False) == "lines only (no shaded bands)"):
         fails.append("6: the title's band note")
     print("SELF-TEST " + ("PASSED" if not fails else "FAILED: " + "; ".join(fails)))
     return 0 if not fails else 1

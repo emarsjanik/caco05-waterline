@@ -299,6 +299,11 @@ against the water level gets one `consistency filter: ... REVERSED ...` WARNING 
 never a box drawn from one stray line. Lines and bands are coloured by the elevation the DEM
 uses (water level + wave setup when the contours carry it).
 
+**Since 7 Dec 2026 the cron's 7- and 30-day maps draw the lines only** (`daily_elevation_map.py
+--no-bands`; the title says "lines only (no shaded bands)"): with the extra timex and the lower c2
+window a week holds 150+ c2 lines, which show their own spread, and the bands only hid the photo.
+The survey-date and historical maps (`survey_products.py`, `process_historical.py`) still draw them.
+
 | what | data | number | reproduce here | check on the NUC |
 |---|---|---|---|---|
 | A stray and two shore lines; two strays 1 px apart; 0.35 m real change; a 245 px band; columns with only two lines | [SYNTH] self-test | band in 0 of 600 columns from the stray; band top at the shore lines (702 vs 700); change band 703-740; band edges move <= 2 px per column; gaps bridged | `python3 daily_elevation_map.py --self-test` | same |

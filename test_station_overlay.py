@@ -277,9 +277,11 @@ def test_no_station_file(d, old):
     print("a. no station file: the same commands, log and files as the cron before the overlay")
     new = run_cron(make_base(d, "a_new", CRON.read_text()))
     check("the run ends cleanly", new.rc == 0 and "=== run end ===" in new.log, new.out[-300:])
-    check("no check-overlay call, owg.sh run, both cameras mapped, CACO-05's calibration and its pointing log",
+    check("no check-overlay call, owg.sh run, both cameras mapped (lines only: --no-bands), CACO-05's calibration "
+          "and its pointing log",
           not new.py("waterline_station_check.py") and "OWG --no-fetch --no-report" in new.calls
           and len(new.py("daily_elevation_map.py")) == 4 and len(new.py("pointing_daily.py")) == 1
+          and all(c.endswith(" --no-bands") for c in new.py("daily_elevation_map.py"))
           and len(new.py("runup_from_timestack.py")) == 2, new.calls)
     geo = new.py("georectify.py")
     check("georectify: CACO-05's four calibration files",
@@ -299,7 +301,9 @@ def test_no_station_file(d, old):
         return
     gold = run_cron(make_base(d, "a_old", old))
     want = with_weekly([c + " --buoy-csv /B/archive/waves_44008.csv --gauge-csv /B/archive/gauge_8447435.csv"
-                        if c.startswith("PY /B/station_status.py ") else c for c in gold.calls])
+                        if c.startswith("PY /B/station_status.py ")
+                        else c + " --no-bands" if c.startswith("PY /B/daily_elevation_map.py ") else c
+                        for c in gold.calls])
     check("the golden run (the cron before the overlay) ran its chain",
           gold.rc == 0 and len(gold.calls) > 15 and "OWG --no-fetch --no-report" in gold.calls, gold.calls)
     check("the golden run has no weekly frames call; the new one exactly one, just before station_status.py",
@@ -308,8 +312,8 @@ def test_no_station_file(d, old):
           and new.calls.index(WEEKLY_CALL) + 1 == next(i for i, c in enumerate(new.calls)
                                                        if c.startswith("PY /B/station_status.py ")),
           [c for c in new.calls if "weekly_frames.py" in c or "station_status.py" in c])
-    check("the same commands in the same order (station_status.py: + --buoy-csv/--gauge-csv; + the weekly frames "
-          "call before it)", new.calls == want, "\n".join(x for x in set(new.calls) ^ set(want)))
+    check("the same commands in the same order (station_status.py: + --buoy-csv/--gauge-csv; the 7- and 30-day "
+          "maps: + --no-bands; + the weekly frames call before station_status.py)", new.calls == want, "\n".join(x for x in set(new.calls) ^ set(want)))
     check("the same log, line for line (timestamps aside)", new.log == gold.log,
           "\n".join(set(new.log.splitlines()) ^ set(gold.log.splitlines())))
     check("the same files, with the same contents", new.files() == gold.files(),
