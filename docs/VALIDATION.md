@@ -2770,7 +2770,7 @@ than the series, or more than 7 days from its nearest DEM, keep C's setup.
 * **[NUC] Evaluation, step by step.** Nothing here is validated on real photos yet.
   1. After the pull, run both of these:
      ```
-     python3 test_pointing_daily.py               # ends "all pointing_daily tests passed" (~35 s on the floor venv)
+     python3 test_pointing_daily.py               # ends "all pointing_daily tests passed" (~2.5 min on the floor venv)
      python3 pointing_daily.py --self-test --image archive/images_timex/<a clear c2 timex>.jpg   # ends PASS
      ```
      The second plants the same turns on a real c2 frame (no scipy needed) and recovers them.
@@ -2843,6 +2843,75 @@ than the series, or more than 7 days from its nearest DEM, keep C's setup.
     outside the search, and the detector can follow another edge. c1's +1.17 m lines already sit
     ~33 px below its envelope floor at the calibration (`waterline_consistency.py`). The gates still
     allow up to 2.5 deg, so read such a day's lines in the comparison before trusting them.
+
+* **References by time of day, and a bank that grows from passing frames (Dec 2026).**
+  * **What went wrong.** `archive/pointing_daily_c1.json` and `_c2.json` read 'no reading' on every
+    day from 20 Oct to 9 Dec 2026 (25-26 Nov: 'no frames'). A read-only diagnostic on the NUC (10 Dec;
+    `pointing_check.match` / `solve_rotation` on `archive/images_timex`, 2448 x 2048, against the one
+    bank frame of 2 Oct 14:30 UTC, the live EO, no mask), inliers at 0.05 deg:
+
+    | pair | c1 | c2 |
+    |---|---|---|
+    | bank 2 Oct 14:30 -> 2 Oct 17:00 (same day) | 631 | 965 |
+    | 10 Dec 15:00 -> 10 Dec 18:00 (same day, 3 h apart) | 2 | 6 |
+    | bank 2 Oct 14:30 -> 10 Dec 18:00 | 3 | 2 |
+    | 2 Oct 17:00 -> 10 Dec 18:00 | 2 | 7 |
+    | 15 Nov 17:00 -> 10 Dec 18:00 (about the same time of day) | (15 Nov foggy) | **77** |
+
+    In winter the low sun moves the bluff's shadow across the beach through the day (c1's 13:00
+    EST picture is mostly shadow), so frames hours apart do not match, and the October 14:30 frame
+    matches no December frame. Frames at the same time of day weeks apart still do. The log sampled
+    3 frames spread over 13-20 UTC (13:00 / ~16:30 / 20:00), never 14:30. The hourly monitor
+    (`owg.sh` -> `pointing_check.py`, the same single reference) logged c1 79 ok / 998 unmatched and
+    c2 137 ok / 1 moved / 939 unmatched of 1,077.
+  * **What changed** (`pointing_daily.py`'s docstring, part 3, gives each rule):
+    * Each frame is matched against up to 3 references nearest its UTC time of day (then the closest
+      date), and a day's frames are taken within 45 min of the references' times of day, the last one
+      45-90 min away where the bank may grow (`--frames`, `--utc-hours` keep their meaning; with no
+      reference near, the frames spread over the hours as before).
+    * The bank's ANCHOR is the reference as before (the owner's bank at this calibration, else the
+      log's own). A frame that passes every gate on a day that reads 'ok' becomes the rolling
+      reference of its UTC hour in `archive/pointing_daily_reference/<cam>/rolling/`, with its
+      absolute pointing (the calibration plus the change measured through its chain), its chain
+      depth and its accumulated 1-sigma error (per link `pointing_check.rotation_se_deg`, the
+      rotation's formal error about its worst axis from the inliers' residuals; links add in
+      quadrature). One per hour; replaced by a newer passing frame once 7 days old
+      (`--refresh-days`) or by a shallower one. Caps: depth 30, 0.05 deg (`--max-chain-depth`,
+      `--max-chain-sigma`): beyond them a frame reads but is not added. Never added: a day that
+      reads 'moved' / 'MOVED', a frame over 0.1 deg from the calibration, a BLIND date. A new
+      calibration starts a new chain.
+    * `d_deg` is still the change from the calibration (through the anchor), so the gates,
+      `would_correct_eo_deg` and `storm_watch.py` read the same quantity. `turn_sigma` and the
+      'ambiguous' call stay relative to the matched reference, where dirt on the window matches at
+      zero turn. Each frame records its reference, `chain_depth` and `chain_sigma_deg`.
+    * `--no-rolling` gives the behaviour before, for comparison. `pointing_check.measure` gained
+      `feat=` (a frame's features computed once for several references) and `rot_se_deg`.
+  * **[SYNTH]** (`test_pointing_daily.py`): a scene whose look changes with the time of day and, slowly,
+    with the season. One 14:30 reference with frames spread over the hours reads no day of 7. The new
+    log reads all 7 within 0.005 deg of a planted drift (0.05 required), through the anchor while it
+    matches and then a chain 3 links deep (accumulated 0.005 deg). A planted 0.5 deg turn reads MOVED
+    that day and the next, and neither is added. The caps, a new calibration and dirt against a
+    rolling reference are tested too.
+  * **[NUC] Backfill, once** (both cameras, in date order from the anchor's day so the bank grows
+    forward; every day of the range is measured again):
+    ```
+    python3 pointing_daily.py --days 2026-10-02 2026-12-09
+    grep "^pointing c" logs/timex_cron.log | tail     # the cron's own lines after; the backfill prints its own
+    ```
+    About 4.4 s a camera-day at `--frames 3` on the floor venv (2.3 GHz Xeon: SIFT ~0.5 s a frame, a
+    match ~0.5 s, up to 3 matches a frame): ~10 min for 69 days and both cameras there. Expect a few
+    times that on the NUC (~30-60 min; `--frames 2` takes two thirds). Run it after the cron's
+    evening run or with the cron paused (it rewrites the same JSON). `--redo-no-reading` re-measures
+    only the days without a reading. To start the bank afresh, remove
+    `archive/pointing_daily_reference/<cam>/rolling/` first. Then read the log's `chain_depth` and
+    `chain_sigma_deg`. A day 'no reading' in a row of readings is fog or rain. A run of them that
+    starts at some date means the chain lost the light: give an anchor of that season
+    (`pointing_check.py --add-reference`).
+  * **Still missing: the hourly monitor.** `owg.sh`'s `pointing_check.py` still matches every hour
+    against the one bank of `calibration/pointing/<cam>/` and logs the winter frames 'unmatched'.
+    It is unchanged here. Adding bank frames of other hours and seasons
+    (`pointing_check.py --add-reference`) helps both it and this log's anchor. Until then, this log is
+    the winter record.
 
 ### 4.6c Re-solving the live calibration (`calibrate_eo.py`, a diagnostic)
 
