@@ -827,9 +827,14 @@ def test_tod_choice():
     pick = pdl.choose_frames(fr, 3, (13, 20), [anchor], day)
     hh = [datetime.fromtimestamp(e, tz=timezone.utc).strftime("%H:%M") for e, _, _ in pick]
     grow = "16:00" if datetime(2026, 11, 5).toordinal() % 2 else "13:00"
-    check(hh == sorted(["14:00", "15:00", grow]) and [w.split()[0] for _, _, w in pick if w.startswith("next")] == ["next"],
-          f"a 14:30 reference: two frames within 45 min of it spread (14:00, 15:00), the third 90 min from it where "
-          f"the bank may grow ({grow}: earlier on even days, later on odd ones) -> {hh}")
+    check(hh == sorted(["14:00", "14:30", grow]) and [w.split()[0] for _, _, w in pick if w.startswith("next")] == ["next"],
+          f"a 14:30 reference: the 14:30 frame first, another within 45 min of it (14:00), the third 90 min from it "
+          f"where the bank may grow ({grow}: earlier on even days, later on odd ones) -> {hh}")
+    hh1 = [datetime.fromtimestamp(e, tz=timezone.utc).strftime("%H:%M") for e, _, _ in pdl.choose_frames(fr, 1, (13, 20), [anchor], day)]
+    hh2 = [datetime.fromtimestamp(e, tz=timezone.utc).strftime("%H:%M") for e, _, _ in pdl.choose_frames(fr, 2, (13, 20), [anchor], day)]
+    check(hh1 == ["14:30"] and hh2 == sorted(["14:30", grow]),
+          f"... --frames 1 takes the frame AT the reference's time of day ({hh1}), --frames 2 it and one where the "
+          f"bank may grow ({hh2}), not the window's edges")
     old = [datetime.fromtimestamp(e, tz=timezone.utc).strftime("%H:%M") for e, _ in pdl.spread_frames(fr, 3, (13, 20))]
     check(old == ["13:00", "16:00", "20:00"], f"... where the frames spread over 13-20 UTC miss it ({old})")
     far = dict(anchor, tod=3 * 60)
@@ -843,6 +848,16 @@ def test_tod_choice():
     check([r["name"] for r in c] == ["r1.jpg", "a.jpg", "r0.jpg"],
           "a 14:30 frame: the 14:30 references first, the closer date first (1 Nov's before the 2 Oct anchor), then "
           "the 15:00 one; never a rolling reference of its own day; at most 3")
+    c = pdl.candidates(t0 + int(14.5 * 3600), "x.jpg", "2026-11-02", [anchor] + rolling, 3)
+    check([r["name"] for r in c] == ["r1.jpg", "a.jpg"],
+          "a frame of 2 Nov measured again: never a rolling reference of a later day (it reads as it did the first time)")
+    sl = [dict(r, slot=14, tod=870.0) for r in rolling[:2]] + [dict(rolling[2], slot=17)]
+    asof = {r["name"] for r in pdl.bank_as_of([anchor] + sl, "2026-11-03") if r["kind"] == "rolling"}
+    check(asof == {"r1.jpg"} and {r["name"] for r in pdl.bank_as_of([anchor] + sl, "2026-11-05")} == {"a.jpg", "r0.jpg", "r2.jpg"},
+          "the bank as of a day: of each hour's references, the newest of an earlier day (the superseded kept for days "
+          "measured again)")
+    check([pdl.link_floor_deg(n) for n in (40, 59, 60, 99, 100, 5000)] == [0.040, 0.040, 0.038, 0.038, 0.024, 0.024],
+          "a link's error is at least the planted study's (0.040/0.038/0.024 deg at 40-59/60-99/100+ inliers)")
 
 
 class _Light:
@@ -897,6 +912,7 @@ def test_rolling_bank(d):
             p = put(k, h, drift(k))
             if k == 0 and h == 14.5:                  # the owner's bank frame: 14:30 UTC of the first day, as on the NUC
                 shutil.copy2(str(p), str(bank / "c2" / p.name))
+                bank_frame = p.name
                 (bank / "c2" / p.name).with_suffix(".json").write_text(json.dumps(
                     {"eo": EO2.tolist(), "eo_file": "CACO05_c2_20251113_EO-CV.yaml"}))
     base = [sys.executable, str(HERE / "pointing_daily.py"), "--camera", "c2", "--image-dir", str(img_dir),
@@ -938,19 +954,31 @@ def test_rolling_bank(d):
           f"({anchor_tried[0]['inliers'] if anchor_tried else '?'} inliers)")
     check(any(f.get("chain_depth") == 1 and f["reference_kind"] == "anchor" for f in days[D[2]]["frames"]),
           f"{D[2]}: the anchor and the day-old rolling reference both match: the anchor is kept (depth 1)")
-    rdir = d / "new" / "pointing_daily_reference" / "c2" / "rolling"
-    metas = [json.loads(p.read_text()) for p in sorted(rdir.glob("*.json"))]
-    m = metas[0] if len(metas) == 1 else {}
+    chains = [p for p in (d / "new" / "pointing_daily_reference" / "c2" / "rolling").iterdir() if p.is_dir()]
+    rdir = chains[0]
+    mp = {p.with_suffix(".jpg").name: json.loads(p.read_text()) for p in sorted(rdir.glob("*.json"))}
+    metas = list(mp.values())
+    cur = new["rolling"]["references"]
+    newest = max(mp, key=lambda k: mp[k]["rolling"]["day"]) if mp else None
+    m = mp.get(newest) or {}
     ro = m.get("rolling") or {}
     k7 = D.index(ro.get("day", D[0]))
     ang = np.degrees(np.asarray(m.get("eo", EO2), float)[3:6] - EO2[3:6])
-    check(len(metas) == 1 and ro.get("slot") == 14 and ro.get("day") in (D[6], D[7])
-          and len(list(rdir.glob("*.jpg"))) == 1 and len(list(rdir.glob("*_mask.png"))) == 1
-          and np.allclose(m["anchor_eo"], EO2.tolist()) and max(abs(a - b) for a, b in zip(ang, drift(k7))) < 0.01
-          and ro["depth"] >= 3 and 0 < ro["sigma_deg"] < 0.05 and ro["sigma_deg"] >= ro["link_sigma_deg"],
-          f"one rolling reference per hour (14 UTC; the older ones replaced), of {ro.get('day')}: its ABSOLUTE "
-          f"pointing (the calibration turned by {ang.round(3).tolist()} deg, planted {list(drift(k7))}), depth "
-          f"{ro.get('depth')}, accumulated 1-sigma {ro.get('sigma_deg')} deg, its chain's calibration, a land mask")
+    added = sum(len(days[x]["bank"]["added"]) for x in D[1:])
+    check(len(chains) == 1 and rdir.name == pdl.chain_id(EO2, [bank_frame]) and len(cur) == 1
+          and cur[0]["frame"] == newest
+          and ro.get("slot") == 14 and ro.get("day") in (D[6], D[7]) and len(metas) == added
+          and new["rolling"]["superseded"] == added - 1 and all(x["rolling"]["slot"] == 14 for x in metas)
+          and len(list(rdir.glob("*.jpg"))) == added and len(list(rdir.glob("*_mask.png"))) == added
+          and np.allclose(m["anchor_eo"], EO2.tolist()) and m["anchors"] == [bank_frame]
+          and max(abs(a - b) for a, b in zip(ang, drift(k7))) < 0.01
+          and ro["depth"] >= 3 and 0 < ro["sigma_deg"] < 0.05 and ro["sigma_deg"] >= ro["link_sigma_deg"]
+          and ro["link_sigma_deg"] >= 0.024 > ro["link_sigma_formal_deg"],
+          f"one rolling reference per hour in use (14 UTC, of {ro.get('day')}; the {added - 1} it superseded kept for "
+          f"days measured again), in its chain's folder (calibration and anchor frames): its ABSOLUTE pointing (the "
+          f"calibration turned by {ang.round(3).tolist()} deg, planted {list(drift(k7))}), depth {ro.get('depth')}, "
+          f"accumulated 1-sigma {ro.get('sigma_deg')} deg (each link at least the planted study's 0.024 deg; formal "
+          f"{ro.get('link_sigma_formal_deg')}), a land mask")
     held = days[D[2]]["bank"]["not_added"]
     check(days[D[1]]["bank"]["added"] and any("replaced by a newer frame once 2 days old" in w["why"] for w in held)
           and days[D[3]]["bank"]["replaced"] and new["rolling"]["references"][0]["slot_utc"] == "14"
@@ -959,14 +987,42 @@ def test_rolling_bank(d):
           f"each day's line says the chain and what was added")
     sig = [f["chain_sigma_deg"] for x in D[1:] for f in days[x]["frames"] if f.get("passes")]
     link = [f["link_sigma_deg"] for x in D[1:] for f in days[x]["frames"] if f.get("passes")]
-    check(all(s_ >= l_ for s_, l_ in zip(sig, link)) and sig[-1] > link[-1],
-          f"the 1-sigma error accumulates in quadrature along the chain (per link {min(link):.5f}-{max(link):.5f} deg, "
-          f"accumulated to {sig[-1]:.5f} by the last day)")
+    dep = [f["chain_depth"] for x in D[1:] for f in days[x]["frames"] if f.get("passes")]
+    check(all(s_ >= l_ for s_, l_ in zip(sig, link)) and sig[-1] > link[-1]
+          and all(abs(s_ - 0.024 * np.sqrt(k)) < 0.002 for s_, k in zip(sig, dep)),
+          f"the 1-sigma error accumulates in quadrature along the chain (per link {min(link):.4f}-{max(link):.4f} deg, "
+          f"the floor; accumulated to {sig[-1]:.4f} by the last day, {dep[-1]} links)")
+    adm = [f["admission"]["why"] for x in D[1:] for f in days[x]["frames"] if f.get("passes")]
+    check(all(a.startswith("read through an anchor") or ">= 8 from its rolling reference" in a for a in adm),
+          f"every frame added was read through the anchor or 8+ standard errors from its rolling reference ({adm[-1]})")
+    n_before = len(list(rdir.glob("*.json")))
     r2, again = run(d / "new", "--days", D[2], D[2], "--frames", "1", "--refresh-days", "2")
     why = again["days"][D[2]]["bank"]["not_added"]
-    check(again["days"][D[2]]["status"] == "ok" and why and f"of {ro['day']}" in why[0]["why"]
-          and len(list(rdir.glob("*.json"))) == 1,
-          f"{D[2]} measured again: it reads, but never replaces the newer reference of its hour ({why[0]['why'][:70]})")
+    check(again["days"][D[2]]["status"] == "ok" and why and "of this day or later" in why[0]["why"]
+          and again["days"][D[2]]["d_deg"] == days[D[2]]["d_deg"] and len(list(rdir.glob("*.json"))) == n_before,
+          f"{D[2]} measured again: it reads as it did, and never replaces the newer reference of its hour "
+          f"({why[0]['why'][:70]})")
+    r2, again = run(d / "new", "--days", D[5], D[7], "--frames", "3", "--refresh-days", "2")
+    same = [(again["days"][x]["status"], again["days"][x]["d_deg"]) == (days[x]["status"], days[x]["d_deg"]) for x in D[5:]]
+    check(all(same) and len(list(rdir.glob("*.json"))) == n_before,
+          f"{D[5]} - {D[7]} measured again into the same log: each reads exactly as it did the first time (through "
+          f"the references it had then, kept), the bank unchanged")
+
+    # --redo-no-reading on a log whose days with a reading predate the bank (the old code's): they are measured for
+    # the bank only, kept as logged, so the days without a reading read through the bank they grew
+    (d / "redo").mkdir()
+    lg = json.loads((d / "new" / "pointing_daily_c2.json").read_text())
+    lg.pop("rolling", None)
+    for x in D[6:]:
+        lg["days"][x] = {"status": "no reading", "d_deg": None}
+    (d / "redo" / "pointing_daily_c2.json").write_text(json.dumps(lg))
+    r, rd_ = run(d / "redo", "--days", D[1], D[7], "--redo-no-reading", "--frames", "1", "--refresh-days", "2")
+    check(all(rd_["days"][x] == lg["days"][x] for x in D[1:6])
+          and all(rd_["days"][x]["status"] == "ok" and max(abs(a - b) for a, b in zip(rd_["days"][x]["d_deg"], drift(k)))
+                  < 0.05 for k, x in ((6, D[6]), (7, D[7])))
+          and f"pointing c2 {D[3]}: kept as logged (ok; --redo-no-reading), measured for the rolling bank only" in r.stdout,
+          f"--redo-no-reading: the days with a reading kept as logged but measured for the bank, so {D[6]} and {D[7]} "
+          f"read through it ({rd_['days'][D[7]]['d_deg']}; through the anchor alone: no reading)")
 
     # (c) a turn of 0.5 deg from day 2 on: MOVED that day and the next, and neither added to the bank
     turned = d / "turned"
@@ -982,6 +1038,7 @@ def test_rolling_bank(d):
     r, mv = run(d / "moved", "--days", D[1], D[3], "--frames", "1", "--refresh-days", "1", img=turned)
     md = mv["days"]
     rd = d / "moved" / "pointing_daily_reference" / "c2" / "rolling"
+    rd = next(p for p in rd.iterdir() if p.is_dir())
     check(md[D[1]]["status"] == "ok" and [md[D[k]]["status"] for k in (2, 3)] == ["MOVED", "MOVED"]
           and all(max(abs(a - b) for a, b in zip(md[D[k]]["d_deg"], plant[k])) < 0.05 for k in (2, 3))
           and all(w["why"].startswith("the day reads MOVED") for k in (2, 3) for w in md[D[k]]["bank"]["not_added"])
@@ -1001,7 +1058,7 @@ def test_rolling_bank(d):
     cd = cap["days"]
     check(all(cd[x]["status"] == "ok" and not cd[x]["bank"]["added"]
               and any("accumulated 1-sigma error" in w["why"] for w in cd[x]["bank"]["not_added"]) for x in D[1:3])
-          and not list((d / "capped_sigma").rglob("rolling/*.json")),
+          and not list((d / "capped_sigma" / "pointing_daily_reference").rglob("*.json")),
           "... and --max-chain-sigma: each day reads through the anchor, no reference added over the cap")
 
     # (e) a new calibration starts a new chain: the old chain's references are not used
@@ -1016,18 +1073,31 @@ def test_rolling_bank(d):
     r, ne = run(d / "new", "--days", D[4], D[5], "--frames", "1", "--refresh-days", "2", "--eo-c2",
                 str(d / "CACO05_c2_20261105_EO-CV.yaml"), "--bank-dir", str(d / "bank2"))
     nd = ne["days"]
-    tried = {t["reference"] for x in D[4:6] for f in nd[x]["frames"] for t in f.get("tried", [])}
-    chain2 = [json.loads(p.read_text()) for p in rdir.glob("*.json") if p.name not in before]
+    tried = {t["reference"] for x in D[4:6] for f in nd[x]["frames"] for t in f.get("tried", [])
+             if t["kind"] == "rolling"}             # (the new anchor is a frame the old chain also holds)
+    new_eo = pdl.load_extrinsics(d / "CACO05_c2_20261105_EO-CV.yaml")      # as the run reads it back
+    rdir2 = pdl.rolling_dir(d / "new", "c2", pdl.chain_id(new_eo, [photo_name(t3, "CACO05", "c2")]))
+    chain2 = [json.loads(p.read_text()) for p in rdir2.glob("*.json")]
+    others = [p for p in rdir.parent.iterdir() if p.is_dir() and p != rdir]
     # the new anchor (3rd day's 14:30 frame) is TAKEN AS the new calibration's pointing: the turn is from that frame
     want = [np.array(drift(k)) - np.array(drift(3)) for k in (4, 5)]
     old_jpg = {Path(n).with_suffix(".jpg").name for n in before}
-    check(nd[D[4]]["status"] == "ok" and old_jpg and not tried & old_jpg and len(chain2) == 1
+    check(nd[D[4]]["status"] == "ok" and old_jpg and not tried & old_jpg and len(chain2) == 1 and others == [rdir2]
+          and sorted(p.name for p in rdir.glob("*.json")) == sorted(before)
           and np.allclose(chain2[0]["anchor_eo"], eo_new.tolist()) and chain2[0]["rolling"]["depth"] == 1
           and all(rdir.joinpath(n).read_bytes() == b for n, b in before.items())
           and all(max(abs(a - b) for a, b in zip(nd[x]["d_deg"], w)) < 0.01 for x, w in zip(D[4:6], want)),
           f"(e) a new calibration (EO file and pointing changed): the old chain's reference is never tried, a new "
           f"chain starts at depth 1 from the new anchor, the old one's files untouched; the turn is from the new "
           f"anchor ({nd[D[4]]['d_deg']}, planted {np.round(want[0], 3).tolist()})")
+    other = photo_name(t3, "CACO05", "c2")
+    check(pdl.chain_id(EO2, [bank_frame]) != pdl.chain_id(EO2, [bank_frame, other])
+          and len(pdl.rolling_entries(rdir, EO2, [bank_frame])) == len(before)
+          and pdl.rolling_entries(rdir, EO2, [bank_frame, other]) == []
+          and pdl.rolling_entries(rdir, eo_new, [bank_frame]) == [],
+          "... and so does a new anchor frame at the SAME calibration (the owner adds one to the bank: its pointing is "
+          "the calibration's by the owner's word, which the old chain's need not agree with): the old chain's "
+          "references are not used with it")
 
 
 def test_rolling_dirt():
@@ -1062,7 +1132,111 @@ def test_rolling_dirt():
               f"{tag}: the camera turned 1.0 deg, the dirt matches the rolling reference at no turn (relative "
               f"{fr['d_rel_deg']}, i.e. {[float(x) for x in fr['d_deg']]} from the calibration), {fr.get('features')}, turn_sigma "
               f"{fr.get('turn_sigma')} from the REFERENCE: no reading, nothing added ({'; '.join(fr['why_not'])[:80]})")
+    # the review's case: dirt in the rolling reference AND the frame, the scene lost, the camera turned 0.2 deg. The
+    # dirt's consensus may pass the reading's gates (here turn_sigma ~4.0, at the gate), but it is never added
+    tex = pdl.textured_scene(IO2, contrast=15, seed=1)
+    ref = d / "ref_both.jpg"
+    cv2.imwrite(str(ref), dirt(pdl.rotated_view(tex, IO2, EO2, ref_eo), 1200))
+    ref.with_suffix(".json").write_text(json.dumps({"eo": ref_eo.tolist(), "anchor_eo": EO2.tolist()}))
+    ent = {"path": ref, "name": ref.name, "kind": "rolling", "depth": 1, "sigma_deg": 0.024, "tod": 870.0,
+           "day": "2026-11-01", "slot": 14}
+    noise = np.random.default_rng(5).normal(0, 2.0, (nv, nu, 3))
+    img = np.clip(dirt(pdl.rotated_view(tex, IO2, EO2, pdl.corrected_eo(EO2, (0.2, 0.0, 0.0))), 1200) + noise,
+                  0, 255).astype(np.uint8)
+    fr, full, used = pdl.measure_frame(img, Path("1793716200.x.c2.timex.jpg"), [ent], IO2, EO2, rules, {})
+    fr.update(frame="1793716200.x.c2.timex.jpg", time_utc="14:30")              # as measure_day adds
+    args = SimpleNamespace(max_chain_depth=30, max_chain_sigma=0.05, refresh_days=7)
+    out = pdl.grow_bank("c2", "2026-11-03", {"status": "ok"},
+                        [(fr, 1793716200, d / "nope.jpg", full, used)] if full is not None else [], [ent],
+                        d / "rolling", IO2, EO2, "x.yaml", args, ["a.jpg"])
+    check(abs(fr["d_rel_deg"][0]) < 0.02 and not out["added"] and not (d / "rolling").exists()
+          and (not fr["passes"] or (fr["admission"]["ok"] is False and "dirt" in out["not_added"][0]["why"])),
+          f"dirt in the reference and the frame, scene lost, a 0.2 deg turn: the dirt reads the reference's pointing "
+          f"(relative {fr['d_rel_deg']}, turn_sigma {fr.get('turn_sigma')}, "
+          f"{'passes the reading gates' if fr['passes'] else 'no reading'}) and is not added to the bank"
+          + (f" ({fr['admission']['why'][:70]}...)" if fr.get("admission") else ""))
     shutil.rmtree(d)
+
+
+def test_bank_rules(d):
+    print("the rolling bank's rules one by one (grow_bank on frames that passed, admission; no matching)")
+    import cv2
+    d = Path(d) / "bank_rules"
+    img = d / "img"
+    img.mkdir(parents=True)
+    args = SimpleNamespace(max_chain_depth=30, max_chain_sigma=0.05, refresh_days=7)
+
+    def passing(day, hh, full=(0.02, 0.0, 0.0), inliers=300, depth=2, sig=0.034, adm=True):
+        t = datetime.strptime(day, "%Y-%m-%d").replace(hour=hh, minute=30, tzinfo=timezone.utc)
+        p = img / photo_name(t, "CACO05", "c2")
+        cv2.imwrite(str(p), np.full((60, 80, 3), 128, np.uint8))
+        fr = {"frame": p.name, "time_utc": f"{hh:02d}:30", "inliers": inliers, "turn_sigma": 20.0, "chain_depth": depth,
+              "chain_sigma_deg": sig, "link_sigma_deg": 0.024,
+              "admission": {"ok": adm, "why": "test" if adm else "the match may be dirt on the window that reference "
+                                                                 "shares"}}
+        return fr, calendar.timegm(t.timetuple()), p, np.array(full, float), {"name": "ref.jpg", "kind": "rolling"}
+    rdir = d / "rolling" / "chain"
+    refs = []
+    ok = {"status": "ok"}
+
+    def grow(day, ent, ps):
+        return pdl.grow_bank("c2", day, ent, ps, refs, rdir, IO2, EO2, "x.yaml", args, ["a.jpg"])
+    out = grow("2026-11-10", {"status": "moved"}, [passing("2026-11-10", 14)])
+    check(not out["added"] and out["not_added"][0]["why"].startswith("the day reads moved") and not refs,
+          "a day that reads 'moved' (0.1-0.5 deg) adds nothing")
+    out = grow("2026-11-10", ok, [passing("2026-11-10", 14, full=(0.0, 0.12, 0.0)), passing("2026-11-10", 15, adm=False)])
+    check(not out["added"] and "0.120 deg from the calibration, more than 0.1" in out["not_added"][0]["why"]
+          and "dirt" in out["not_added"][1]["why"] and not refs,
+          "on a day that reads 'ok': a frame 0.12 deg from the calibration is not added, nor one whose match may be dirt "
+          "its rolling reference shares (admission)")
+    first = passing("2026-11-10", 14)
+    out = grow("2026-11-10", ok, [first])
+    meta = json.loads(first[2].name and (rdir / first[2].name).with_suffix(".json").read_text())
+    check(out["added"] and len(refs) == 1 and meta["anchors"] == ["a.jpg"] and meta["rolling"]["inliers"] == 300,
+          "a frame that passes on an 'ok' day becomes its hour's reference, its .json naming its chain's anchors")
+    out = grow("2026-11-20", ok, [passing("2026-11-20", 14, inliers=60)])
+    check(not out["added"] and "a weaker frame does not replace it" in out["not_added"][0]["why"] and len(refs) == 1,
+          f"10 days on, a frame of 60 inliers (under 80 and under the reference's 300) does not replace it")
+    out = grow("2026-11-21", ok, [passing("2026-11-21", 14, inliers=120)])
+    check(out["added"] and out["replaced"] and len(refs) == 2 and (rdir / first[2].name).exists()
+          and pdl.slot_current(refs, 14, "2026-11-22")["day"] == "2026-11-21"
+          and pdl.slot_current(refs, 14, "2026-11-21")["day"] == "2026-11-10",
+          "one of 120 inliers does; the reference it supersedes is kept, for the days before it measured again")
+    out = grow("2026-11-15", ok, [passing("2026-11-15", 14)])
+    check(not out["added"] and "of this day or later" in out["not_added"][0]["why"] and len(refs) == 2,
+          "a day measured again (15 Nov) never displaces a reference of a later day")
+    # admission: through a rolling reference, turn_sigma 8+ or a second reference of another day
+    ent = lambda n, day, kind="rolling": {"name": n, "kind": kind, "day": day}          # noqa: E731
+    res = lambda r, full, ts=5.0, passes=True: {"r": r, "rec": {"turn_sigma": ts}, "d": [0] if passes else None,  # noqa: E731
+                                                "full": np.array(full, float)}
+    keep = res(ent("r.jpg", "2026-11-01"), (0.05, -0.03, 0.0), ts=4.5)
+    a1, _ = pdl.admission(keep, [keep, res(ent("s.jpg", "2026-11-01"), (0.05, -0.03, 0.0)),
+                                 res(ent("o.jpg", "2026-10-25"), (0.25, -0.03, 0.0))], None, None, 0.1)
+    seq = [res(ent("f.jpg", "2026-10-20"), (0.05, -0.03, 0.0), passes=False),
+           res(ent("o.jpg", "2026-10-25"), (0.08, -0.01, 0.02))]
+    a2, more = pdl.admission(keep, [keep], lambda r: [0, 1], lambda c: seq[c], 0.1)
+    a3, _ = pdl.admission(res(ent("a.jpg", "2026-10-02", "anchor"), (0.05, 0, 0), ts=4.5), [], None, None, 0.1)
+    a4, _ = pdl.admission(res(ent("r.jpg", "2026-11-01"), (0.05, 0, 0), ts=9.0), [], None, None, 0.1)
+    check(not a1["ok"] and "dirt" in a1["why"] and a2["ok"] and "o.jpg" in a2["why"] and len(more) == 2
+          and a3["ok"] and a4["ok"],
+          "admission: a rolling match at turn_sigma 4.5 is not confirmed by a reference of the SAME day nor by one "
+          "0.2 deg away; it is by a passing reference of another day within 0.1 deg (one that fails does not count); "
+          "an anchor's, or turn_sigma 9, needs none")
+    # the command: --no-rolling never into the live log; one run per camera's log at a time
+    import fcntl
+    r = subprocess.run([sys.executable, str(HERE / "pointing_daily.py"), "--camera", "c2", "--no-rolling"],
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+    check(r.returncode == 2 and "--log-dir of its own" in r.stdout,
+          "--no-rolling without a --log-dir of its own is refused (it would overwrite the live log)")
+    log_dir = d / "locked"
+    log_dir.mkdir()
+    with open(str(log_dir / ".pointing_daily_c2.lock"), "a") as f:
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        r = subprocess.run([sys.executable, str(HERE / "pointing_daily.py"), "--camera", "c2", "--log-dir", str(log_dir),
+                            "--image-dir", str(img), "--bank-dir", str(d / "nobank")],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+    check(r.returncode == 0 and "skipped" in r.stdout and not (log_dir / "pointing_daily_c2.json").exists(),
+          "the cron's call while another run (a backfill) holds the camera's lock: skipped, the log untouched")
 
 
 def test_cron():
@@ -1117,6 +1291,7 @@ def main():
         test_provenance_readme_lines(d)
         test_live_log(d)
         test_tod_choice()
+        test_bank_rules(d)
         test_rolling_bank(d)
         test_rolling_dirt()
         test_cron()

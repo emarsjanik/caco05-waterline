@@ -156,43 +156,73 @@ THREE PARTS, none of which changes a product unless asked:
        * the day's frames are chosen within TOD_WINDOW_MIN (45 min) of a
          reference's time of day (the same half-hour and its neighbours:
          the sun's azimuth moves ~11 deg in 45 min, a quarter of the 3 h
-         over which December frames stopped matching), spread over them;
-         with --frames 2 or more the last one is a frame 45-90 min from a
-         reference, where the bank may grow; with no reference near any
-         frame, spread over --utc-hours as before (choose_frames).
+         over which December frames stopped matching): first the frame
+         nearest each reference's time (the 14:30 frame for a 14:30
+         reference), then the others spread; with --frames 2 or more the
+         last one is a frame 45-90 min from a reference, where the bank may
+         grow; with no reference near any frame, spread over --utc-hours as
+         before (choose_frames).
      THE ROLLING BANK (archive/pointing_daily_reference/<cam>/rolling/).
      A frame that passes every gate may become a reference for its UTC
      hour, its .json holding its ABSOLUTE pointing (the calibration's
      angles plus the change measured through its chain: CIRN angles add
      exactly), its time, its chain depth (anchor 0; a frame measured
      against a depth-k reference is depth k+1) and its accumulated 1-sigma
-     turn error. Per link, the error is pointing_check.rotation_se_deg:
-     the fitted rotation's error about its worst axis (roll, for a narrow
-     view) from the inliers' residual scatter, the s and N of turn_sigma
-     (sqrt of the largest eigenvalue of s^2 N^-1); along a chain the links
-     add in quadrature, sigma_k+1 = sqrt(sigma_k^2 + link^2). That is the
-     random part: a change of light between the two frames can move
-     features more (the planted study: <= 0.10 deg at 40-59 inliers
-     against another day), which is why a chain's drift is also bounded
-     by the calibration (below). The rules (grow_bank):
-       * at most one rolling reference per camera and UTC hour; it is
-         replaced only by a NEWER frame that passes, once it is
-         --refresh-days (7) old or by a shallower one: the chain grows one
-         link a week, not a day (~9 links over a 60-day backfill), and a
-         week of season is well inside what same-time frames bridge;
+     turn error. Per link, the error is the larger of
+     pointing_check.rotation_se_deg (the fitted rotation's formal error
+     about its worst axis, roll for a narrow view, from the inliers'
+     residual scatter: sqrt of the largest eigenvalue of s^2 N^-1, the s
+     and N of turn_sigma; 0.0003-0.02 deg, logged as
+     link_sigma_formal_deg) and LINK_FLOOR_DEG for its inliers: 0.040,
+     0.038 and 0.024 deg at 40-59, 60-99 and 100+ inliers, a change of
+     light between two frames moving the features more than their scatter
+     says (the planted rotations against another day: <= 0.101, 0.094,
+     0.060 deg in those bands, taken as ~2.5 sigma). Along a chain the
+     links add in quadrature, sigma_k+1 = sqrt(sigma_k^2 + link^2), so the
+     0.05 deg cap binds as the error it means: 4 links of 100+ inliers, 1
+     of fewer. The rules (grow_bank):
+       * at most one rolling reference per camera and UTC hour in use; it
+         is superseded only by a NEWER frame that passes, once it is
+         --refresh-days (7) old or by a shallower one, and only by a frame
+         of 2 x MATCH_INLIERS (80) inliers or more, or no fewer than it had
+         (a hazy frame does not displace a crisp one): the chain grows one
+         link a week, not a day, and a week of season is well inside what
+         same-time frames bridge. A superseded reference is KEPT (~1 MB a
+         frame, ~8 a week a camera): a day is measured against the
+         references its hours held BEFORE it (bank_as_of), never one of
+         that day or later, so a range measured again reads as it did the
+         first time and never displaces what the bank learnt since;
        * a frame whose chain would be deeper than --max-chain-depth (30)
          or whose accumulated error would exceed --max-chain-sigma
          (0.05 deg) gives its reading but is not added;
+       * a frame read through a ROLLING reference is added only when its
+         match cannot be dirt on the window that reference shares (a drop
+         or a salt film that stays for days is in last week's frame too and
+         matches at zero turn from it; on a day the scene is lost it can
+         pass the gates, ~5% of such frames at turn_sigma ~4): turn_sigma
+         ROLLING_ADMIT_SIGMA (8) or more (dirt alone: 0.5-4.3 in every
+         synthetic trial; real matches of different days 4.9-18.5), or the
+         frame read within MATCH_ERR_DEG through a second reference of
+         ANOTHER capture day that passes on its own (a superseded one
+         counts; up to CORROBORATE_MAX more matches). Its 'admission' says
+         which. The READING needs the gates only, as before;
        * nothing of a day that reads 'moved' or 'MOVED' is added (a turned
          camera must not become the new normal silently: the days after a
          turn read against the references from before it, and say 'moved'
-         until they age out and the owner gives a new calibration), nor a
+         for as long as those still match; references never expire, they
+         stop matching as the season moves, and then the log reads 'no
+         reading' until the owner gives a new calibration or anchor), nor a
          frame more than POINT_WARN_DEG (0.1 deg) from the calibration in
          pan, tilt or roll (the anchor's own turn from it being none), nor
          a frame of a BLIND date;
-       * a new calibration (EO file and angles) starts a new chain: a
-         rolling reference is used only when its 'anchor_eo' is the
-         current calibration (same_eo), as the anchors must be.
+       * a new calibration (EO file and angles) or a change of the anchor
+         frames (the owner adds one to pointing_check's bank: its pointing
+         is the calibration's by the owner's word, which the old chain's
+         need not agree with) starts a new chain in a folder of its own,
+         rolling/<chain_id>/ (chain_id: the calibration's angles and the
+         anchors' names); the old chain's files are left as they are.
+     Once the chain is capped, nothing more is added: the slots keep their
+     last references, which read the days for as long as they match.
      What stays RELATIVE to the matched reference: turn_sigma and the
      'ambiguous' call (frame_record), since dirt on the window matches at
      zero turn from the REFERENCE frame; d_deg, the runner-up's turn and
@@ -208,15 +238,25 @@ THREE PARTS, none of which changes a product unless asked:
 
      BACKFILL. The cron logs new days only (--lookback-days 7 --max-days
      2): a day logged 'no reading' is not measured again. Re-run a range
-     in date order, so the bank grows forward from the anchor's day:
-       python3 pointing_daily.py --days 2026-10-02 2026-12-09
+     in date order, from the anchor's day to YESTERDAY (UTC: the cron never
+     revisits a day it logged, so stopping earlier leaves the days between
+     as they are), so the bank grows forward from the anchor's day:
+       python3 pointing_daily.py --days 2026-10-02 $(date -u -d yesterday +%F)
      (every day of the range again; --redo-no-reading keeps the days that
-     already read). About 4-5 s a camera-day at --frames 3 on the floor
-     venv's 2.3 GHz Xeon (SIFT on 2448x2048 ~0.5 s a frame, a match ~0.5 s,
-     up to 3 matches a frame): ~10 min for 60 days and both cameras there;
-     at a few times that on the NUC, ~30-60 min (--frames 2: two thirds).
-     To start the rolling bank afresh, remove
-     archive/pointing_daily_reference/<cam>/rolling/ first.
+     already read as logged, but still measures them so the bank grows
+     through them: the same time). About 4-5 s a camera-day at --frames 3
+     on the floor venv's 2.3 GHz Xeon (SIFT on 2448x2048 ~0.5 s a frame, a
+     match ~0.5 s, up to 3 matches a frame, up to 2 more to confirm a frame
+     for the bank): ~10 min for 60 days and both cameras there; at a few
+     times that on the NUC, ~30-60 min (--frames 2: two thirds; untimed
+     there). Each camera's log is locked while a run writes it
+     (log_dir/.pointing_daily_<cam>.lock): a run of --days waits for it, the
+     cron's call skips a camera a backfill holds (its days are logged by a
+     later run). Run again over the same range, it reads the same (the
+     superseded references are kept). To start the rolling bank afresh,
+     remove archive/pointing_daily_reference/<cam>/rolling/ first. To try it
+     without touching the live log: --log-dir <a scratch folder> (the bank
+     dir and the archive are only read).
 
      THE HOURLY MONITOR (owg.sh -> pointing_check.py, archive/
      pointing_<cam>.csv) is unchanged: it still matches every hour's frame
@@ -233,9 +273,10 @@ days against the survey products' pointing tables).
 Usage:
     python3 pointing_daily.py                          the cron's call: new days, both cameras
     python3 pointing_daily.py --camera c1 --days 2026-09-25 2026-10-02     these days again
-    python3 pointing_daily.py --days 2026-10-02 2026-12-09                 the backfill, in date order
-    python3 pointing_daily.py --days 2026-10-20 2026-12-09 --redo-no-reading     only the days without a reading
-    python3 pointing_daily.py --days ... --no-rolling  the behaviour before Dec 2026 (one anchor, frames spread)
+    python3 pointing_daily.py --days 2026-10-02 $(date -u -d yesterday +%F)    the backfill, in date order
+    python3 pointing_daily.py --days 2026-10-02 <yesterday> --redo-no-reading  the same, the days that read kept as logged
+    python3 pointing_daily.py --days ... --no-rolling --log-dir /tmp/pointing_old
+        the behaviour before Dec 2026 (one anchor, frames spread), into a folder of its own
     python3 pointing_daily.py --reference-day 2026-10-07 --camera c2       a reference of that day
     python3 pointing_daily.py --self-test [--image <c2 timex.jpg>]
         planted turns of a synthetic scene (or of a real c2 frame) recovered through the gates, the
@@ -737,15 +778,40 @@ TOD_WINDOW_MIN = 45.0
 TOD_REACH_MIN = 90.0
 TOD_BUCKET_MIN = 15.0          # time-of-day gaps closer than this rank as equal (then the closest date first)
 REFS_PER_FRAME = 3             # the references a frame is matched against at most (a few s each on the NUC)
-# The rolling bank (log_dir/pointing_daily_reference/<cam>/rolling/): at most one reference per camera and UTC hour
-# (its slot), replaced only by a newer frame that passes, and only once it is ROLLING_REFRESH_DAYS old (or by a
-# shallower one): a chain grows one link per refresh, not per day (a 60-day backfill: ~9 links), and a week of
+# The rolling bank (log_dir/pointing_daily_reference/<cam>/rolling/<chain>/): at most one reference per camera and UTC
+# hour (its slot) in use, superseded only by a newer frame that passes, and only once it is ROLLING_REFRESH_DAYS old (or
+# by a shallower one): a chain grows one link per refresh, not per day (the error cap then binds), and a week of
 # season is well inside what same-time frames bridge (c2: 25 days, 15 Nov -> 10 Dec). The chain's caps: a frame
 # measured through a reference whose chain would then be deeper than ROLLING_MAX_DEPTH links, or whose accumulated
 # 1-sigma turn error would exceed ROLLING_MAX_SIGMA_DEG, gives its reading but is not added.
 ROLLING_REFRESH_DAYS = 7
 ROLLING_MAX_DEPTH = 30
 ROLLING_MAX_SIGMA_DEG = 0.05
+# A link's 1-sigma error is at least LINK_FLOOR_DEG for its inlier count: the formal error (rotation_se_deg, from the
+# inliers' own scatter: 0.0003-0.02 deg) leaves out what a change of light between two frames does to where the
+# features sit, which the planted rotations against ANOTHER day measured (survey_products.py MATCH_ERR_DEG: the
+# largest error <= 0.101 deg at 40-59 inliers, 29 trials; <= 0.094 at 60-99, 41; <= 0.060 at 100-199, 11). Taking
+# each band's largest error as ~2.5 sigma (the largest of a few dozen trials, each of three angles), the floors are
+# 0.040, 0.038 and 0.024 deg; 200 inliers or more were not studied and keep the 100-199 floor. So the chain cap binds
+# as the error it means: at 0.05 deg, 4 links of 100+ inliers (0.048), 1 of fewer.
+LINK_FLOOR_DEG = ((60, 0.040), (100, 0.038), (None, 0.024))
+# A frame read through a ROLLING reference is ADDED to the bank only when its match cannot be dirt on the window that
+# the reference shares (a drop or a salt film that stays for days is in last week's frame too, and matches at zero
+# turn from it): turn_sigma ROLLING_ADMIT_SIGMA or more (dirt-only consensus read 0.5-4.3 in every synthetic trial
+# here, Oct and Dec 2026; real matches of different days 4.9-18.5), or the same frame read within MATCH_ERR_DEG through
+# a second reference of ANOTHER capture day that passes the gates on its own (two independent dirt passes: ~0.25%).
+# Its READING needs the gates only, as before.
+ROLLING_ADMIT_SIGMA = 8.0
+CORROBORATE_MAX = 2            # further references tried at most to corroborate a frame read through a rolling one
+
+
+def link_floor_deg(inliers):
+    """The least 1-sigma error (deg) of one link with this many inliers (LINK_FLOOR_DEG)."""
+    n = int(inliers or 0)
+    for top, v in LINK_FLOOR_DEG:
+        if top is None or n < top:
+            return v
+    return LINK_FLOOR_DEG[-1][1]
 
 
 def tod_of(epoch):
@@ -782,24 +848,41 @@ def anchor_entries(paths):
     return out
 
 
-def rolling_dir(log_dir, cam):
-    return Path(log_dir) / "pointing_daily_reference" / cam / "rolling"
+def chain_id(eo, anchors):
+    """A rolling chain's name: the calibration's angles and the anchor frames it started from. A new calibration,
+    or a change of the anchors (the owner adds a frame to pointing_check's bank: its pointing is the calibration's by
+    the owner's word, which the old chain's need not agree with), starts a new chain in a folder of its own."""
+    key = json.dumps({"eo": [round(float(x), 9) for x in np.asarray(eo, float)],
+                      "anchors": sorted(Path(a).name for a in anchors)}, sort_keys=True)
+    return hashlib.sha256(key.encode()).hexdigest()[:12]
 
 
-def rolling_entries(rdir, eo):
-    """The rolling references of a camera whose chain started at this calibration (their .json's anchor_eo; a new
-    calibration starts a new chain and the old one's are not used), as bank entries; never one of a BLIND date."""
+def rolling_dir(log_dir, cam, chain=None):
+    """The rolling bank of a camera (log_dir/pointing_daily_reference/<cam>/rolling/), one folder per chain."""
+    d = Path(log_dir) / "pointing_daily_reference" / cam / "rolling"
+    return d / chain if chain else d
+
+
+def rolling_entries(rdir, eo, anchors=None):
+    """Every rolling reference of a chain (its folder rdir), the ones a newer frame superseded too (kept: a day
+    measured again reads through the references it had the first time, bank_as_of), as bank entries; only those
+    whose 'anchor_eo' is this calibration and whose 'anchors' are these anchor frames (when given), never one of a
+    BLIND date."""
     import survey_products as sp
+    want = sorted(Path(a).name for a in anchors) if anchors is not None else None
     out = []
     for j in sorted(Path(rdir).glob("*.json")):
         img = j.with_suffix(".jpg")
         if not img.exists() or not same_eo(j, eo, "anchor_eo"):
             continue
         try:
-            r = json.loads(j.read_text())["rolling"]
+            meta = json.loads(j.read_text())
+            r = meta["rolling"]
+            if want is not None and sorted(meta.get("anchors") or []) != want:
+                continue
             ent = {"path": img, "name": img.name, "kind": "rolling", "depth": int(r["depth"]),
                    "sigma_deg": float(r["sigma_deg"]), "tod": float(r["tod_min"]), "day": str(r["day"]),
-                   "slot": int(r["slot"])}
+                   "slot": int(r["slot"]), "inliers": int(r.get("inliers") or 0)}
         except (OSError, ValueError, KeyError, TypeError):
             continue
         if ent["day"] not in sp.BLIND_DATES:
@@ -807,13 +890,30 @@ def rolling_entries(rdir, eo):
     return out
 
 
+def slot_current(refs, slot, day):
+    """The rolling reference a slot held when `day` was measured in date order: its newest one of an EARLIER day
+    (of one day, the smaller accumulated error), or None."""
+    held = [r for r in refs if r["kind"] == "rolling" and r.get("slot") == slot and (r.get("day") or "") < day]
+    return max(held, key=lambda r: (r["day"], -r["sigma_deg"], r["name"])) if held else None
+
+
+def bank_as_of(refs, day):
+    """The references a day is measured against: the anchors, and of each hour's rolling references the one it held
+    before that day (slot_current). Never a reference of that day or later: a range measured again reads as it did
+    the first time, in date order, whatever the bank gained since."""
+    slots = sorted({r["slot"] for r in refs if r["kind"] == "rolling"})
+    cur = [slot_current(refs, s, day) for s in slots]
+    return [r for r in refs if r["kind"] != "rolling"] + [r for r in cur if r is not None]
+
+
 def choose_frames(frames, n, hours, refs, day):
     """
-    Up to n of a day's frames inside the UTC hours, chosen where the references are: the frames within
-    TOD_WINDOW_MIN of a reference's time of day, spread evenly over them, and the last one (n >= 2) a frame further
-    than that but within TOD_REACH_MIN, nearest a reference (on even days the earlier of a tie, on odd days the
-    later: the bank grows both ways), so the bank can reach the hours it lacks. A day with no frame near any
-    reference: spread_frames (the frames spread over the hours, as before). -> [(epoch, Path, why chosen)] by time.
+    Up to n of a day's frames inside the UTC hours, chosen where the references are: first the frame nearest each
+    reference's time of day (within TOD_WINDOW_MIN; the references in order of that gap), then the other frames
+    within TOD_WINDOW_MIN spread evenly over them, and the last one (n >= 2) a frame further than that but within
+    TOD_REACH_MIN, nearest a reference (on even days the earlier of a tie, on odd days the later: the bank grows both
+    ways), so the bank can reach the hours it lacks. A day with no frame near any reference: spread_frames (the
+    frames spread over the hours, as before). -> [(epoch, Path, why chosen)] by time.
     """
     h0, h1 = hours
     inside = [(e, p) for e, p in frames if h0 <= tod_of(e) / 60.0 <= h1]
@@ -826,21 +926,46 @@ def choose_frames(frames, n, hours, refs, day):
     if not at and not near:
         return [(e, p, "spread over the hours (no reference near this time of day)")
                 for e, p in spread_frames(frames, n, hours)]
-    picks = [(e, p, "at a reference's time of day") for e, p in _evenly(at, n - 1 if (at and near and n >= 2) else n)]
+    m = n - 1 if (at and near and n >= 2) else n
+    nearest = set()
+    for t in set(tods):
+        g = min(((tod_gap(tod_of(e), t), e) for e, _ in at), default=None)
+        if g is not None and g[0] <= TOD_WINDOW_MIN:
+            nearest.add(g[1])
+    first = set(_evenly(sorted(nearest), m))          # more references than picks: spread over them
+    rest = [(e, p) for e, p in at if e not in first]
+    picks = [(e, p, "at a reference's time of day (the nearest frame)") for e, p in at if e in first]
+    picks += [(e, p, "at a reference's time of day") for e, p in _evenly(rest, m - len(first))]
     odd = datetime.strptime(day, "%Y-%m-%d").toordinal() % 2 if day else 0
     near = sorted(near, key=lambda ep: (gap[ep[0]], -ep[0] if odd else ep[0]))
     picks += [(e, p, "next to a reference's time of day (where the bank may grow)") for e, p in near[:n - len(picks)]]
     return sorted(picks, key=lambda x: x[0])
 
 
+def _cand_key(t, day):
+    return lambda r: (int(tod_gap(t, r.get("tod")) // TOD_BUCKET_MIN), day_gap(day, r.get("day")), r["depth"],
+                      r["name"])
+
+
 def candidates(epoch, frame_name, day, refs, k=REFS_PER_FRAME):
     """The references a frame is matched against, in order: nearest its UTC time of day (to TOD_BUCKET_MIN), then
     the closest date, then the shallowest; at most k. Never itself (a frame already in the bank, measured again),
-    nor a rolling reference of its own day (the same light and pointing: a match within its own noise)."""
+    nor a rolling reference of its own day or a later one (the same light and pointing: a match within its own
+    noise; and a day measured again reads as it did, bank_as_of)."""
     t = tod_of(epoch)
-    ok = [r for r in refs if r["name"] != frame_name and (r["kind"] == "anchor" or r.get("day") != day)]
-    return sorted(ok, key=lambda r: (int(tod_gap(t, r.get("tod")) // TOD_BUCKET_MIN), day_gap(day, r.get("day")),
-                                     r["depth"], r["name"]))[:max(int(k), 1)]
+    ok = [r for r in refs if r["name"] != frame_name and (r["kind"] == "anchor" or (r.get("day") or "") < day)]
+    return sorted(ok, key=_cand_key(t, day))[:max(int(k), 1)]
+
+
+def corroborators(epoch, frame_name, day, refs, used, tried, k=CORROBORATE_MAX):
+    """References that can confirm a frame read through the rolling reference `used`: of ANOTHER capture day (its
+    dirt is not that frame's), not tried yet, of an earlier day (or an anchor), nearest the frame's time of day
+    first; superseded rolling references count (refs: the whole chain). At most k."""
+    t = tod_of(epoch)
+    ok = [r for r in refs if r["name"] != frame_name and r["name"] not in tried and r.get("day") != used.get("day")
+          and (r["kind"] == "anchor" or (r.get("day") or "") < day)
+          and tod_gap(t, r.get("tod")) <= TOD_REACH_MIN]
+    return sorted(ok, key=_cand_key(t, day))[:max(int(k), 0)]
 
 
 def frame_record(m, probe, ref_eo, eo):
@@ -876,42 +1001,122 @@ def frame_record(m, probe, ref_eo, eo):
     return rec
 
 
-def measure_frame(img, p, cands, io, eo, rules, cache):
+def _wrap(a):
+    a = np.asarray(a, float).copy()
+    a[0] = (a[0] + 180.0) % 360.0 - 180.0
+    return a
+
+
+def _match(img, f, ents, p, io, eo, rules, cache):
+    """One match of a frame (features f) against the references ents (pointing_check.measure keeps the one with the
+    most inliers), its record made absolute (frame_record), its gates, its link error (the formal one and the one
+    used: at least link_floor_deg) and, when it passes, its absolute change in full precision."""
+    import pointing_check as pc
+    refs = []
+    for r in ents:
+        key = str(r["path"])
+        if key not in cache:
+            cache[key] = pc.Reference(r["path"])
+        refs.append(cache[key])
+    m = pc.measure(img, refs, io, min_inliers=rules["min_inliers"], second=True, feat=f)
+    i = next((k for k, x in enumerate(refs) if x.path.name == m.get("reference")), 0)
+    r, ref = ents[i], refs[i]
+    rec = frame_record(m, p, ref.eo, eo)
+    d, why = day_correction(rec, rules)
+    formal = m.get("rot_se_deg") if m.get("status") != "unmatched" else None
+    link = None if formal is None else max(float(formal), link_floor_deg(m.get("inliers")))
+    full = None
+    if d is not None:
+        off = np.degrees(np.asarray(ref.eo, float)[3:6] - np.asarray(eo, float)[3:6])
+        full = _wrap(np.array([m["d_azimuth"], m["d_tilt"], m["d_roll"]], float) + off)
+    return {"r": r, "m": m, "rec": rec, "d": d, "why": why, "link": link, "formal": formal, "full": full,
+            "chain": None if link is None else float(np.hypot(r["sigma_deg"], link))}
+
+
+def _tried(res, why=None):
+    t = {"reference": res["r"]["name"], "kind": res["r"]["kind"], "depth": res["r"]["depth"],
+         "inliers": int(_num(res["rec"].get("inliers")) or 0), "passes": res["d"] is not None}
+    if why:
+        t["for"] = why
+    return t
+
+
+def admission(keep, results, corrob, match, err_deg):
+    """
+    Whether a frame's kept match (keep, of results) may make it a reference (grow_bank), beyond passing the gates:
+    through an anchor, yes; through a rolling reference only with turn_sigma >= ROLLING_ADMIT_SIGMA, or the same
+    frame read within err_deg (MATCH_ERR_DEG) in pan, tilt and roll through another reference of ANOTHER capture day
+    that passes the gates on its own (already among results, else the corroborators corrob(keep) tried one by one
+    with match(ref)). Dirt on the window that the rolling reference shares matches at zero turn from it, and can pass
+    the gates when the scene is lost (fog, spray) and the camera has turned: added, it would carry the pre-turn
+    pointing forward as the new normal. -> ({"ok": bool, "why": str}, [the further results tried]).
+    """
+    r = keep["r"]
+    ts = _num(keep["rec"].get("turn_sigma")) or 0.0
+    if r["kind"] != "rolling":
+        return {"ok": True, "why": "read through an anchor"}, []
+    if ts >= ROLLING_ADMIT_SIGMA:
+        return {"ok": True, "why": f"turn_sigma {ts:.1f} >= {ROLLING_ADMIT_SIGMA:g} from its rolling reference"}, []
+
+    def agrees(o):
+        return (o is not keep and o["d"] is not None and o["r"].get("day") != r.get("day")
+                and float(np.abs(_wrap(o["full"] - keep["full"])).max()) <= err_deg)
+    conf, more = next((o for o in results if agrees(o)), None), []
+    if conf is None and corrob is not None:
+        for c in corrob(r):
+            o = match(c)
+            more.append(o)
+            if agrees(o):
+                conf = o
+                break
+    if conf is not None:
+        return {"ok": True, "why": (f"turn_sigma {ts:.1f} from its rolling reference, confirmed within {err_deg:g} deg "
+                                    f"through {conf['r']['name']} ({conf['r']['kind']}, {conf['r'].get('day')})")}, more
+    return {"ok": False, "why": (f"turn_sigma {ts:.1f} from its rolling reference, under {ROLLING_ADMIT_SIGMA:g}, and no "
+                                 f"reference of another day reads it within {err_deg:g} deg ({len(more)} more tried): "
+                                 f"the match may be dirt on the window that reference shares")}, more
+
+
+def measure_frame(img, p, cands, io, eo, rules, cache, corrob=None, most_inliers=False):
     """
     One frame matched against its candidate references (candidates()) one at a time, its features computed once:
     pointing_check.measure(second=True) and frame_record and the gates (day_correction) for each. The result kept:
     of the matches that pass every gate, the one through the shallowest reference (then the smaller accumulated
     error), the anchor before any rolling reference; with none passing, the most inliers (as measure() keeps over
-    a bank). Stops once a match passes and no reference left to try is shallower. -> (the frame's log fields,
-    the absolute change in full precision or None, the reference entry kept or None).
+    a bank). Stops once a match passes and no reference left to try is shallower. A frame kept through a rolling
+    reference is then judged for the bank (admission; corrob(ref, names tried) -> further references of other days
+    to confirm it). most_inliers (--no-rolling, the behaviour before Dec 2026): one pointing_check.measure over all of cands,
+    the most inliers kept, whether it passes or not. -> (the frame's log fields, the absolute change in full
+    precision or None, the reference entry kept or None).
     """
     import pointing_check as pc
+    import survey_products as sp
     f = pc.features(img)
-    tried, best, keep = [], None, None
-    for i, r in enumerate(cands):
-        key = str(r["path"])
-        if key not in cache:
-            cache[key] = pc.Reference(r["path"])
-        ref = cache[key]
-        m = pc.measure(img, [ref], io, min_inliers=rules["min_inliers"], second=True, feat=f)
-        rec = frame_record(m, p, ref.eo, eo)
-        d, why = day_correction(rec, rules)
-        link = m.get("rot_se_deg") if m.get("status") != "unmatched" else None
-        res = {"r": r, "m": m, "rec": rec, "d": d, "why": why, "link": link,
-               "chain": None if link is None else float(np.hypot(r["sigma_deg"], link))}
-        tried.append({"reference": r["name"], "kind": r["kind"], "depth": r["depth"],
-                      "inliers": int(_num(rec.get("inliers")) or 0), "passes": d is not None})
+    tried, results, best, keep = [], [], None, None
+    groups = [list(cands)] if most_inliers else [[r] for r in cands]
+    for i, g in enumerate(groups):
+        if not g:
+            continue
+        res = _match(img, f, g, p, io, eo, rules, cache)
+        results.append(res)
+        tried.append(_tried(res))
         if best is None or tried[-1]["inliers"] > (_num(best["rec"].get("inliers")) or 0):
             best = res
-        if d is not None and (keep is None or (r["depth"], res["chain"] or 0.0) < (keep["r"]["depth"],
-                                                                                  keep["chain"] or 0.0)):
+        if res["d"] is not None and (keep is None or (res["r"]["depth"], res["chain"] or 0.0)
+                                     < (keep["r"]["depth"], keep["chain"] or 0.0)):
             keep = res
         if keep is not None and all(c["depth"] >= keep["r"]["depth"] for c in cands[i + 1:]):
             break
     res = keep or best
     if res is None:
         return {"features": "not measured", "tried": tried}, None, None
-    rec, m, r = res["rec"], res["m"], res["r"]
+    adm = None
+    if keep is not None and not most_inliers:
+        adm, more = admission(keep, results,
+                              (lambda u: corrob(u, {t["reference"] for t in tried})) if corrob is not None else None,
+                              lambda c: _match(img, f, [c], p, io, eo, rules, cache), sp.MATCH_ERR_DEG)
+        tried += [_tried(o, "corroboration") for o in more]
+    rec, r = res["rec"], res["r"]
     fr = {k: rec.get(k) for k in ("features", "inliers", "turn_sigma", "inlier_spread_px", "runner_up_inliers",
                                   "runner_up_d")}
     fr.update(reference=r["name"], reference_kind=r["kind"], tried=tried)
@@ -920,14 +1125,11 @@ def measure_frame(img, p, cands, io, eo, rules, cache):
         fr["d_rel_deg"] = rec.get("d_rel_deg")
     if res["link"] is not None:
         fr.update(chain_depth=r["depth"] + 1, link_sigma_deg=round(res["link"], 4),
-                  chain_sigma_deg=round(res["chain"], 4))
+                  link_sigma_formal_deg=round(res["formal"], 5), chain_sigma_deg=round(res["chain"], 4))
     fr.update(passes=res["d"] is not None, why_not=res["why"])
-    full = None
-    if res["d"] is not None:
-        off = np.degrees(np.asarray(cache[str(r["path"])].eo, float)[3:6] - np.asarray(eo, float)[3:6])
-        full = np.array([m["d_azimuth"], m["d_tilt"], m["d_roll"]], float) + off
-        full[0] = (full[0] + 180.0) % 360.0 - 180.0
-    return fr, full, (r if res["d"] is not None else None)
+    if adm is not None:
+        fr["admission"] = adm
+    return fr, res["full"], (r if res["d"] is not None else None)
 
 
 def live_references(cam, io, eo, eo_file, frames, args):
@@ -992,18 +1194,21 @@ def measure_day(cam, day, frames, refs, ref_names, io, eo, rules, args, cache=No
     frames spread over the hours, as before Dec 2026), each matched against the references nearest its time of day
     (candidates, measure_frame: pointing_check.measure, survey_products.feature_record made absolute, the gates of
     day_correction); the day's median turn FROM THE CALIBRATION over the frames that pass, the spread between them
-    and the EO a correction would use. refs: bank entries (anchor_entries, rolling_entries); ref_names: the anchors'
-    frames (never measured against themselves). -> (the day's entry, [(frame entry, epoch, Path, absolute change,
-    reference entry) of the frames that pass], for grow_bank).
+    and the EO a correction would use. refs: bank entries (anchor_entries, rolling_entries: the whole chain, of
+    which the day uses what bank_as_of gives it, and its superseded references to confirm a frame for the bank);
+    ref_names: the anchors' frames (never measured against themselves). -> (the day's entry, [(frame entry, epoch,
+    Path, absolute change, reference entry) of the frames that pass], for grow_bank).
     """
     import cv2
     import survey_products as sp
     cache = {} if cache is None else cache
     hours = tuple(float(x) for x in args.utc_hours.split("-"))
-    if getattr(args, "no_rolling", False):
+    no_rolling = getattr(args, "no_rolling", False)
+    now = refs if no_rolling else bank_as_of(refs, day)
+    if no_rolling:
         chosen = [(e, p, "spread over the hours (--no-rolling)") for e, p in spread_frames(frames, args.frames, hours)]
     else:
-        chosen = choose_frames(frames, args.frames, hours, refs, day)
+        chosen = choose_frames(frames, args.frames, hours, now, day)
     ent = {"checked_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "frames_in_day": len(frames),
            "frames": []}
     passing = []
@@ -1020,9 +1225,13 @@ def measure_day(cam, day, frames, refs, ref_names, io, eo, rules, args, cache=No
             fr.update(features=rec["features"], passes=False, why_not=day_correction(rec, rules)[1])
             ent["frames"].append(fr)
             continue
-        cands = (refs if getattr(args, "no_rolling", False)
-                 else candidates(e, p.name, day, refs, getattr(args, "refs_per_frame", REFS_PER_FRAME)))
-        out, full, used = measure_frame(img, p, cands, io, eo, rules, cache)
+        if no_rolling:
+            out, full, used = measure_frame(img, p, [r for r in refs if r["name"] != p.name], io, eo, rules, cache,
+                                            most_inliers=True)
+        else:
+            cands = candidates(e, p.name, day, now, getattr(args, "refs_per_frame", REFS_PER_FRAME))
+            corrob = (lambda u, names, e=e, p=p: corroborators(e, p.name, day, refs, u, names))
+            out, full, used = measure_frame(img, p, cands, io, eo, rules, cache, corrob=corrob)
         fr.update(out)
         ent["frames"].append(fr)
         if full is not None:
@@ -1049,7 +1258,7 @@ def measure_day(cam, day, frames, refs, ref_names, io, eo, rules, args, cache=No
     return ent, passing
 
 
-def grow_bank(cam, day, ent, passing, refs, rdir, io, eo, eo_file, args):
+def grow_bank(cam, day, ent, passing, refs, rdir, io, eo, eo_file, args, anchors=()):
     """
     The rolling bank's rules, after a day is measured: a frame that passed every gate becomes the reference of its
     UTC hour (its slot) when
@@ -1057,13 +1266,19 @@ def grow_bank(cam, day, ent, passing, refs, rdir, io, eo, eo_file, args):
         new normal silently), and the frame itself is within POINT_WARN_DEG of the calibration in pan, tilt and
         roll (the anchors' own turn from it is none);
       * its chain stays within the caps: depth (its reference's + 1) <= --max-chain-depth and accumulated 1-sigma
-        error <= --max-chain-sigma (deg);
-      * the slot is empty, or holds an OLDER reference of this chain that is --refresh-days old or more, or deeper;
+        error (each link at least link_floor_deg) <= --max-chain-sigma (deg);
+      * read through a rolling reference, its match cannot be dirt that reference shares (the frame's 'admission':
+        turn_sigma >= ROLLING_ADMIT_SIGMA, or confirmed through a reference of another day);
+      * the slot holds no reference of this day or a later one (a day measured again never displaces what the bank
+        learnt after it), and its reference before this day (slot_current) is none, or --refresh-days old or more,
+        or deeper; and the frame has 2 x MATCH_INLIERS inliers or more, or no fewer than that reference had (a hazy
+        frame does not displace a crisp one);
       * it is not of a BLIND date (survey_products.BLIND_DATES).
-    Of several frames of one slot, the one with the smallest accumulated error. Its .json holds its ABSOLUTE
-    pointing ('eo': the calibration turned by the measured change, which pointing_check.Reference matches from),
-    the calibration its chain started from ('anchor_eo'), its time, chain depth and accumulated error; a land
-    mask is written with it, and the reference it replaces is removed. refs (bank entries) is updated in place.
+    Of several frames of one slot, the one with the smallest accumulated error (then the most inliers). Its .json
+    holds its ABSOLUTE pointing ('eo': the calibration turned by the measured change, which pointing_check.Reference
+    matches from), the calibration and the anchor frames its chain started from ('anchor_eo', 'anchors'), its time,
+    chain depth and accumulated error; a land mask is written with it. The reference it supersedes is KEPT (a day
+    measured again reads through it: bank_as_of; ~1 MB a frame). refs (bank entries) is updated in place.
     -> {"added": [...], "replaced": [...], "not_added": [{frame, why}]} for the day's entry (empty: nothing passed).
     """
     import cv2
@@ -1083,6 +1298,7 @@ def grow_bank(cam, day, ent, passing, refs, rdir, io, eo, eo_file, args):
     for fr, e, p, full, used in passing:
         slot = datetime.fromtimestamp(e, tz=timezone.utc).hour
         depth, sig = fr.get("chain_depth"), fr.get("chain_sigma_deg")
+        adm = fr.get("admission") or {}
         why = None
         if max(abs(x) for x in full) > sp.POINT_WARN_DEG:
             why = (f"turned {max(abs(x) for x in full):.3f} deg from the calibration, more than "
@@ -1093,23 +1309,37 @@ def grow_bank(cam, day, ent, passing, refs, rdir, io, eo, eo_file, args):
             why = f"a chain of {depth} links, over the cap of {args.max_chain_depth}"
         elif sig > args.max_chain_sigma:
             why = f"an accumulated 1-sigma error of {sig:.4f} deg, over the cap of {args.max_chain_sigma:g}"
+        elif not adm.get("ok"):
+            why = adm.get("why") or "not judged for the bank"
         if why:
             out["not_added"].append({"frame": fr["frame"], "why": why})
             continue
-        if slot not in best or sig < best[slot][0]["chain_sigma_deg"]:
+        rank = (sig, -int(_num(fr.get("inliers")) or 0))
+        if slot not in best or rank < best[slot][0]:
             if slot in best:
-                out["not_added"].append({"frame": best[slot][0]["frame"], "why": "another frame of its hour kept"})
-            best[slot] = (fr, e, p, full, used)
+                out["not_added"].append({"frame": best[slot][1][0]["frame"], "why": "another frame of its hour kept"})
+            best[slot] = (rank, (fr, e, p, full, used))
         else:
             out["not_added"].append({"frame": fr["frame"], "why": "another frame of its hour kept"})
-    for slot, (fr, e, p, full, used) in sorted(best.items()):
-        held = [r for r in refs if r["kind"] == "rolling" and r.get("slot") == slot]
-        old = held[0] if held else None
-        if old is not None and not (day > old["day"] and (day_gap(day, old["day"]) >= args.refresh_days
-                                                          or fr["chain_depth"] < old["depth"])):
+    for slot, (_, (fr, e, p, full, used)) in sorted(best.items()):
+        later = [r for r in refs if r["kind"] == "rolling" and r.get("slot") == slot and (r.get("day") or "") >= day]
+        if later:
+            last = max(later, key=lambda r: (r["day"], r["name"]))
+            out["not_added"].append({"frame": fr["frame"], "why": (
+                f"its hour ({slot:02d} UTC) holds {last['name']} of {last['day']}, of this day or later: a day measured "
+                f"again never displaces it")})
+            continue
+        old = slot_current(refs, slot, day)
+        n_in = int(_num(fr.get("inliers")) or 0)
+        if old is not None and not (day_gap(day, old["day"]) >= args.refresh_days or fr["chain_depth"] < old["depth"]):
             out["not_added"].append({"frame": fr["frame"], "why": (
                 f"its hour ({slot:02d} UTC) holds {old['name']} of {old['day']} (depth {old['depth']}), replaced by a "
                 f"newer frame once {args.refresh_days} days old or by a shallower one")})
+            continue
+        if old is not None and n_in < 2 * sp.MATCH_INLIERS and n_in < int(old.get("inliers") or 0):
+            out["not_added"].append({"frame": fr["frame"], "why": (
+                f"{n_in} inliers, under {2 * sp.MATCH_INLIERS} and under the {old.get('inliers')} of its hour's "
+                f"reference {old['name']}: a weaker frame does not replace it")})
             continue
         img = cv2.imread(str(p))
         if img is None:
@@ -1119,31 +1349,27 @@ def grow_bank(cam, day, ent, passing, refs, rdir, io, eo, eo_file, args):
         shutil.copy2(str(p), str(dst))
         eo_abs = corrected_eo(eo, full)
         meta = {"eo": eo_abs.tolist(), "eo_file": str(eo_file), "anchor_eo": np.asarray(eo, float).tolist(),
+                "anchors": sorted(Path(a).name for a in anchors), "chain": rdir.name,
                 "what": ("pointing_daily.py's rolling reference: a frame that passed every gate, its pointing the "
                          "calibration turned by the change measured through its chain (log only)"),
                 "rolling": {"day": day, "time_utc": fr["time_utc"], "tod_min": tod_of(e), "slot": slot,
                             "depth": fr["chain_depth"], "sigma_deg": fr["chain_sigma_deg"],
-                            "link_sigma_deg": fr.get("link_sigma_deg"), "d_deg": [round(float(x), 4) for x in full],
+                            "link_sigma_deg": fr.get("link_sigma_deg"),
+                            "link_sigma_formal_deg": fr.get("link_sigma_formal_deg"),
+                            "d_deg": [round(float(x), 4) for x in full],
                             "measured_against": used["name"], "inliers": fr.get("inliers"),
-                            "turn_sigma": fr.get("turn_sigma"),
+                            "turn_sigma": fr.get("turn_sigma"), "admission": (fr.get("admission") or {}).get("why"),
                             "made_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}}
         dst.with_suffix(".json").write_text(json.dumps(meta, indent=1) + "\n")
         cv2.imwrite(str(dst.with_name(dst.stem + "_mask.png")), land_mask(img.shape[:2], io, eo_abs))
-        if old is not None and old["path"] != dst:
-            for q in (old["path"], old["path"].with_suffix(".json"),
-                      old["path"].with_name(old["path"].stem + "_mask.png")):
-                try:
-                    q.unlink()
-                except OSError:
-                    pass
-            out["replaced"].append({"frame": old["name"], "day": old["day"], "depth": old["depth"]})
         if old is not None:
-            refs.remove(old)
+            out["replaced"].append({"frame": old["name"], "day": old["day"], "depth": old["depth"],
+                                    "kept": "superseded, kept for days measured again"})
+        refs[:] = [r for r in refs if r["name"] != dst.name]
         refs.append({"path": dst, "name": dst.name, "kind": "rolling", "depth": fr["chain_depth"],
-                     "sigma_deg": fr["chain_sigma_deg"], "tod": tod_of(e), "day": day, "slot": slot})
+                     "sigma_deg": fr["chain_sigma_deg"], "tod": tod_of(e), "day": day, "slot": slot, "inliers": n_in})
         out["added"].append({"frame": p.name, "time_utc": fr["time_utc"], "slot_utc": f"{slot:02d}",
-                             "depth": fr["chain_depth"],
-                             "sigma_deg": fr["chain_sigma_deg"]})
+                             "depth": fr["chain_depth"], "sigma_deg": fr["chain_sigma_deg"]})
     return out
 
 
@@ -1164,14 +1390,16 @@ def rolling_summary(bank, rdir, args):
     """The log header's account of the rolling bank: its folder, its rules and its references by hour."""
     if getattr(args, "no_rolling", False):
         return {"used": False, "why": "--no-rolling"}
-    return {"used": True, "dir": str(rdir),
+    cur = [r for r in bank_as_of(bank, "9999-12-31") if r["kind"] == "rolling"]
+    return {"used": True, "dir": str(rdir), "chain": Path(rdir).name,
             "rules": {"tod_window_min": TOD_WINDOW_MIN, "tod_reach_min": TOD_REACH_MIN,
                       "refs_per_frame": args.refs_per_frame, "refresh_days": args.refresh_days,
-                      "max_chain_depth": args.max_chain_depth, "max_chain_sigma_deg": args.max_chain_sigma},
+                      "max_chain_depth": args.max_chain_depth, "max_chain_sigma_deg": args.max_chain_sigma,
+                      "link_floor_deg": [list(x) for x in LINK_FLOOR_DEG], "admit_turn_sigma": ROLLING_ADMIT_SIGMA},
             "references": [{"frame": r["name"], "slot_utc": f"{r['slot']:02d}", "day": r["day"], "depth": r["depth"],
                             "sigma_deg": r["sigma_deg"]}
-                           for r in sorted(bank, key=lambda r_: (r_.get("slot", -1), r_["name"]))
-                           if r["kind"] == "rolling"]}
+                           for r in sorted(cur, key=lambda r_: (r_.get("slot", -1), r_["name"]))],
+            "superseded": sum(1 for r in bank if r["kind"] == "rolling") - len(cur)}
 
 
 def day_line(cam, day, ent, eo_name):
@@ -1198,6 +1426,33 @@ def day_line(cam, day, ent, eo_name):
             + f"); log only: the live products keep {eo_name}")
 
 
+def take_lock(path, wait, cam):
+    """One run per camera's log at a time (a backfill by hand and the cron's call would each rewrite the log and the
+    rolling bank): an exclusive lock on log_dir/.pointing_daily_<cam>.lock, held until the process ends. The cron's
+    call (wait False) skips the camera when it is held, its days logged by a later run; a run of --days waits. ->
+    the open lock file, or None (skipped). Where fcntl is missing (not Linux), no lock."""
+    try:
+        import fcntl
+    except ImportError:
+        return True
+    f = open(str(path), "a")
+    try:
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        if not wait:
+            print(f"pointing {cam}: another pointing_daily.py run holds {path} (a backfill?): skipped; its days are "
+                  f"logged by a later run")
+            f.close()
+            return None
+        print(f"pointing {cam}: waiting for {path} (another pointing_daily.py run)")
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+    _LOCKS.append(f)
+    return f
+
+
+_LOCKS = []
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[1])
     ap.add_argument("--camera", nargs="+", default=["c1", "c2"], choices=["c1", "c2"])
@@ -1214,8 +1469,8 @@ def main():
     ap.add_argument("--max-days", type=int, default=2,
                     help="days measured per camera and run, newest first (default 2: a backlog fills over a few runs)")
     ap.add_argument("--redo-no-reading", action="store_true",
-                    help="with --days: only the days not logged or logged 'no reading' / 'no frames' (the days the "
-                         "single reference could not read); the days with a reading are kept as logged")
+                    help="with --days: the days logged with a reading are kept as logged; they are still measured, "
+                         "in date order, so the rolling bank grows through them (as long as the full run)")
     ap.add_argument("--frames", type=int, default=3,
                     help="frames per day (default 3): at the references' times of day, the last one next to them "
                          "where the bank may grow; spread over --utc-hours when no reference is near")
@@ -1235,7 +1490,8 @@ def main():
                          f"{ROLLING_MAX_SIGMA_DEG:g})")
     ap.add_argument("--no-rolling", action="store_true",
                     help="the behaviour before Dec 2026, for comparison: the anchor(s) only, frames spread over the "
-                         "hours, no rolling reference used or added")
+                         "hours, no rolling reference used or added; needs a --log-dir of its own (never the live "
+                         "log's)")
     ap.add_argument("--reference-day", default=None,
                     help="make the log's own reference from this day's frame nearest 17:00 UTC (when it has none)")
     ap.add_argument("--self-test", action="store_true", help="planted turns recovered (no scipy needed)")
@@ -1249,6 +1505,9 @@ def main():
         ap.error(f"--utc-hours {args.utc_hours!r}: expected e.g. 13-20")
     if args.redo_no_reading and not args.days:
         ap.error("--redo-no-reading needs --days FIRST LAST")
+    if args.no_rolling and Path(args.log_dir).resolve() == ARCHIVE.resolve():
+        ap.error(f"--no-rolling is for comparison: give it a --log-dir of its own (e.g. /tmp/pointing_old), not the "
+                 f"live log's {ARCHIVE}")
     rules = station_rules()
     today = datetime.now(timezone.utc).date()
     for cam in args.camera:
@@ -1257,6 +1516,9 @@ def main():
         eo = load_extrinsics(eo_path)
         log_path = Path(args.log_dir) / f"pointing_daily_{cam}.json"
         Path(args.log_dir).mkdir(parents=True, exist_ok=True)
+        lock = take_lock(Path(args.log_dir) / f".pointing_daily_{cam}.lock", wait=bool(args.days), cam=cam)
+        if lock is None:
+            continue
         log = load_log(log_path) or {}
         frames = archive_frames(args.image_dir, cam, eo_station(eo_path))
         refs, rinfo = live_references(cam, io, eo, eo_path.name, frames, args)
@@ -1277,23 +1539,38 @@ def main():
             Path(args.log_dir).mkdir(parents=True, exist_ok=True)
             save_log(log_path, log)
             continue
+        keep = set()
         if args.days:
             a, b = (datetime.strptime(x, "%Y-%m-%d").date() for x in args.days)
             todo = [(a + timedelta(days=k)).isoformat() for k in range((b - a).days + 1)]
             if args.redo_no_reading:
-                todo = [d for d in todo if (log["days"].get(d) or {}).get("status") in (None, "no reading",
-                                                                                         "no frames")]
+                keep = {d for d in todo if (log["days"].get(d) or {}).get("status") not in (None, "no reading",
+                                                                                             "no frames")}
+                if args.no_rolling:
+                    todo = [d for d in todo if d not in keep]
         else:
             new = [(today - timedelta(days=k)).isoformat() for k in range(1, max(args.lookback_days, 1) + 1)]
             todo = sorted([d for d in new if d not in log["days"]], reverse=True)[:max(args.max_days, 0)]
-        rdir = rolling_dir(args.log_dir, cam)
-        bank = anchor_entries(refs) + ([] if args.no_rolling else rolling_entries(rdir, eo))
+        rdir = rolling_dir(args.log_dir, cam, chain_id(eo, refs))
+        bank = anchor_entries(refs) + ([] if args.no_rolling else rolling_entries(rdir, eo, refs))
         names = set(p.name for p in refs)
         cache = {}
         for day in sorted(todo):
+            if not args.no_rolling:                 # the features of references this day cannot use are let go
+                now = {str(r["path"]) for r in bank_as_of(bank, day)}
+                for k in [k for k in cache if k not in now]:
+                    del cache[k]
             ent, passing = measure_day(cam, day, frames.get(day) or [], bank, names, io, eo, rules, args, cache)
             if not args.no_rolling:
-                ent["bank"] = grow_bank(cam, day, ent, passing, bank, rdir, io, eo, eo_path.name, args)
+                ent["bank"] = grow_bank(cam, day, ent, passing, bank, rdir, io, eo, eo_path.name, args, refs)
+            if day in keep:                         # --redo-no-reading: measured for the bank only, kept as logged
+                grew = "; ".join(f"its {x['time_utc']} frame made the {x['slot_utc']} UTC reference"
+                                 for x in (ent.get("bank") or {}).get("added") or [])
+                print(f"pointing {cam} {day}: kept as logged ({log['days'][day].get('status')}; --redo-no-reading), "
+                      f"measured for the rolling bank only" + (f": {grew}" if grew else ""))
+                log["rolling"] = rolling_summary(bank, rdir, args)
+                save_log(log_path, log)
+                continue
             # what this day was measured against (the header's calibration and reference are the latest run's; each
             # frame says which reference, anchor or rolling, it was read through)
             ent.update(calibration=dict(log["calibration"]),
