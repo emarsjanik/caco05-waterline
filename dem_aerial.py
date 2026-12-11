@@ -48,8 +48,9 @@ else the transverse Mercator series), in the grid's datum used as WGS 84:
 about 1-1.5 m apart on Cape Cod, less than the placement error of Google's
 imagery.
 
-Exit status: 0 page and KMZ written; 5 no aerial photo (KMZ written, no
-page); 1 failure (no grids, unreadable files; nothing written).
+Exit status: 0 page and KMZ written; 5 no usable aerial photo (KMZ written,
+no page); 1 failure (no grids, unreadable files: nothing written; or the page
+or the KMZ failed: a WARNING, the other one still written).
 
 Usage:
     python3 dem_aerial.py <stem> [--contours CSV] [--basemap DIR | --photo FILE]
@@ -103,11 +104,45 @@ def _world_file(img_path):
     return None
 
 
-def load_photo(path):
+def _geokeys(tags):
+    """{GeoKey id: value} of a GeoTIFF's GeoKeyDirectory (the keys stored in the directory itself)."""
+    k = list(tags.get(34735) or [])
+    out = {}
+    for i in range(4, len(k) - 3, 4):
+        if k[i + 1] == 0:                                  # the value is in the directory (SHORT)
+            out[k[i]] = int(k[i + 3])
+        else:
+            out[k[i]] = None                               # stored elsewhere: present, value not read here
+    return out
+
+
+def _aux_epsg(img_path):
+    """The EPSG code a GDAL .aux.xml beside the image gives (<SRS>EPSG:n</SRS>, or the WKT's last
+    AUTHORITY["EPSG","n"], which is the frame's own), else None."""
+    p = Path(str(img_path) + ".aux.xml")
+    if not p.exists():
+        return None
+    m = re.search(r"<SRS[^>]*>(.*?)</SRS>", p.read_text(errors="replace"), re.S)
+    if not m:
+        return None
+    t = html.unescape(m.group(1))
+    m1 = re.fullmatch(r"\s*EPSG:(\d+)\s*", t)
+    if m1:
+        return int(m1.group(1))
+    if re.match(r"\s*GEOGCS|\s*GEOGCRS", t):
+        return "geographic"
+    a = re.findall(r'AUTHORITY\["EPSG",\s*"?(\d+)"?\]|ID\["EPSG",\s*(\d+)\]', t)
+    return int(a[-1][0] or a[-1][1]) if a else None
+
+
+def load_photo(path, epsg_given=None):
     """The photo and where it lies: {'rgb': (H, W, 3) uint8, 'x0', 'ytop' (outer upper-left corner, m),
-    'px' (m), 'epsg' (None when the file does not say), 'rec' (its fetch_aerial .json, or {})}.
-    Reads fetch_aerial's .json (pointing at a JPEG/PNG and its world file), a GeoTIFF (ModelPixelScale and
-    ModelTiepoint, north up), or an image with a world file. ValueError when it cannot be placed."""
+    'px' (m), 'epsg' (an EPSG code, 'geographic' (latitude/longitude, unusable), or None when the file does not
+    say), 'rec' (its fetch_aerial .json, or {})}. Reads fetch_aerial's .json (pointing at a JPEG/PNG and its
+    world file), a GeoTIFF (ModelPixelScale and ModelTiepoint, north up; its ProjectedCSTypeGeoKey, and
+    PixelIsPoint shifts the tie half a pixel), or an image with a world file (its frame from a GDAL .aux.xml
+    beside it). `epsg_given` (--photo-epsg) is the frame of a photo that does not say. ValueError when it
+    cannot be placed."""
     from PIL import Image
     path = Path(path)
     rec = {}
@@ -123,12 +158,14 @@ def load_photo(path):
         if abs(sx - sy) > 1e-6 * sx or tie[0] or tie[1]:
             raise ValueError(f"{path.name}: not square pixels tied at the corner")
         x0, ytop, px = float(tie[3]), float(tie[4]), float(sx)
-        keys = tags.get(34735)
-        if keys and epsg is None:
-            k = list(keys)
-            for i in range(4, len(k) - 3, 4):
-                if k[i] == 3072:
-                    epsg = int(k[i + 3])
+        gk = _geokeys(tags)
+        if gk.get(1025) == 2:                              # PixelIsPoint: the tie is the pixel's centre
+            x0, ytop = x0 - px / 2, ytop + px / 2
+        if epsg is None:
+            if gk.get(3072) not in (None, 32767):         # ProjectedCSTypeGeoKey (32767 = user-defined)
+                epsg = gk[3072]
+            elif gk.get(1024) == 2 or (2048 in gk and 3072 not in gk):   # ModelTypeGeographic
+                epsg = "geographic"
     else:
         wf = _world_file(path)
         if wf is None:
@@ -138,27 +175,53 @@ def load_photo(path):
             raise ValueError(f"{wf.name}: a rotated or non-square world file")
         px = v[0]
         x0, ytop = v[4] - px / 2, v[5] + px / 2
+        if epsg is None:
+            epsg = _aux_epsg(path)
+    if epsg is None and epsg_given:
+        epsg = int(epsg_given)
     rgb = np.asarray(im.convert("RGB"))
     return {"rgb": rgb, "x0": x0, "ytop": ytop, "px": px, "epsg": epsg, "rec": rec, "path": path}
 
 
-def find_photo(basemap, epsg, photo=None):
+def photo_extent(ph):
+    """(x0, x1, y0, y1) of a photo."""
+    H, W = ph["rgb"].shape[:2]
+    return ph["x0"], ph["x0"] + W * ph["px"], ph["ytop"] - H * ph["px"], ph["ytop"]
+
+
+def find_photo(basemap, epsg, photo=None, photo_epsg=None, over=None):
     """(photo or None, why not). `photo`: a file to use; else the preferred one in `basemap`
-    (fetch_aerial.photo_records' order) that is in the DEM's frame."""
+    (fetch_aerial.photo_records' order) that is in the DEM's frame. A photo must say its frame (its .json,
+    GeoTIFF keys or .aux.xml; else `photo_epsg`) and, when `over` (x0, x1, y0, y1) is given, overlap it."""
     cand = [Path(photo)] if photo else [p for p, _ in fetch_aerial.photo_records(basemap)]
     if not cand:
         return None, f"no aerial photo in {basemap} (run once: python3 fetch_aerial.py)"
     why = []
     for p in cand:
         try:
-            ph = load_photo(p)
+            ph = load_photo(p, photo_epsg)
         except (OSError, ValueError, KeyError) as exc:
             why.append(f"{p.name}: {exc}")
             continue
-        if ph["epsg"] is not None and int(ph["epsg"]) != int(epsg):
+        if ph["epsg"] is None:
+            why.append(f"{p.name} does not say its frame (no GeoTIFF projection key, .json or .aux.xml): give "
+                       f"--photo-epsg {epsg} if it is in the DEM's")
+            continue
+        if ph["epsg"] == "geographic":
+            why.append(f"{p.name} is in latitude/longitude, the DEM in EPSG:{epsg}")
+            continue
+        if int(ph["epsg"]) != int(epsg):
             why.append(f"{p.name} is in EPSG:{ph['epsg']}, the DEM in EPSG:{epsg}")
             continue
+        if over is not None:
+            e = photo_extent(ph)
+            if e[0] >= over[1] or e[1] <= over[0] or e[2] >= over[3] or e[3] <= over[2]:
+                why.append(f"{p.name} does not overlap the DEM (photo {e[0]:.0f}-{e[1]:.0f} E, {e[2]:.0f}-"
+                           f"{e[3]:.0f} N)")
+                continue
         return ph, ""
+    if not photo:
+        why.append("python3 fetch_aerial.py --refresh fetches a photo again")
     return None, "; ".join(why)
 
 
@@ -379,7 +442,8 @@ def page_text(d, photo, lines, line_note, cams, station, epsg, extent, gamma, ph
         when = rec.get("flown") or rec.get("year")
         cap1 = (f"Aerial photo: {name}" + (f" (flown {when})" if when and str(when) not in name else "")
                 + f", {photo['px']:.2f} m pixels; the beach has changed since it was taken: read the lines "
-                  f"against the land, not against the photo's shoreline."
+                  f"against the land, not against the photo's shoreline. The lines may sit a metre or so off "
+                  f"the photo (its placement and the datum)."
                 + (f" Photo credit: {rec['credit']}." if rec.get("credit") else ""))
         if not photo_covers:
             cap1 += " The photo does not cover the whole map (plain grey)."
@@ -756,6 +820,8 @@ def main(argv=None):
                     help="folder of fetch_aerial.py's photo (default basemap/ here)")
     ap.add_argument("--photo", default=None, help="a photo to use instead: its .json, a GeoTIFF, or an image "
                                                   "with a world file, in the DEM's frame")
+    ap.add_argument("--photo-epsg", type=int, default=None,
+                    help="the frame (EPSG) of a --photo that does not say it (no .json, GeoTIFF key or .aux.xml)")
     ap.add_argument("--eo", action="append", default=None,
                     help="camera EO file (repeatable; default the cron's live calibration/"
                          "CACO05_c1_20251113_EO-CV.yaml and _c2_)")
@@ -792,28 +858,30 @@ def main(argv=None):
     rc = 0
     photo = None
     if not args.no_page:
-        photo, why = find_photo(args.basemap, epsg, args.photo)
+        photo, why = find_photo(args.basemap, epsg, args.photo, args.photo_epsg, data_extent(d))
         if photo is None:
             print(f"NOTE: aerial page NOT drawn: {why}")
             rc = EXIT_NO_PHOTO
         else:
+            # a failure here is a WARNING, not an ERROR (an optional page: station_status.py reads ERROR in the
+            # cron log as ALERT), and the KMZ below is still written
             try:
                 lay = draw_page(d, photo, lines, line_note, cams, page, args.station, epsg)
+                rec = photo["rec"]
+                print(f"wrote {page}  ({lay['size_px'][0]} x {lay['size_px'][1]} px; photo "
+                      f"{rec.get('short') or Path(photo['path']).name})")
             except Exception as exc:
                 import traceback
-                traceback.print_exc()
-                print(f"ERROR: aerial page NOT drawn ({exc!r})")
-                return 1
-            rec = photo["rec"]
-            print(f"wrote {page}  ({lay['size_px'][0]} x {lay['size_px'][1]} px; photo "
-                  f"{rec.get('short') or Path(photo['path']).name})")
+                traceback.print_exc(file=sys.stdout)
+                print(f"WARNING: aerial page NOT drawn ({exc!r})")
+                rc = 1
     if not args.no_kmz:
         try:
             k = write_kmz(d, lines, cams, kmz, args.station, epsg, photo)
         except Exception as exc:
             import traceback
-            traceback.print_exc()
-            print(f"ERROR: KMZ NOT written ({exc!r})")
+            traceback.print_exc(file=sys.stdout)
+            print(f"WARNING: KMZ NOT written ({exc!r})")
             return 1
         print(f"wrote {kmz}  ({k['bytes'] / 1e6:.2f} MB; open in Google Earth)")
     return rc

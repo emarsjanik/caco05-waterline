@@ -450,6 +450,9 @@ the details, the licences and the one-line change for the GPS daily email.
 | Web Mercator tiles onto the UTM grid | [SYNTH] test, network stood in for | a mark at a known UTM point on synthetic tiles lands within 1 px on the clip | same (e) | - |
 | KMZ corners | [SYNTH] test | each corner back in UTM within 0.5 m (the series round trip is under 1 mm; it agrees with the repository's independent forward series to 0.3 mm) | same (a, c) | open the .kmz in Google Earth: the DEM on the beach, within a metre or two |
 | The real fetch | not run here (the network to the services was closed) | - | - | `python3 fetch_aerial.py`: prints the service, year, size; `basemap/aerial_*.json` |
+| The photo's frame | [SYNTH] test | a GeoTIFF in latitude/longitude, one with no projection key (unless `--photo-epsg`), a world-file image whose `.aux.xml` says EPSG:26986, and a photo that does not overlap the DEM are all "no photo" (exit 5, the reason printed); a PixelIsPoint GeoTIFF is placed half a pixel over | same (d) | - |
+| The fetch's robustness | [SYNTH] test, network stood in for | 0.2 m pixels at 42 N take tile level 19; a 720 x 720 m area needs at most 600 tiles; too many tiles: a coarser level, not a failure; a tile timing out twice arrives on the third try; every tile timing out: "try again later", NAIP; a --refresh that falls back to NAIP moves the MassGIS photo to `basemap/old/` | same (e) | - |
+| Stale files | [SYNTH] test | the 7-day DEM not rebuilt (disabled, no calibration, georectification failed, no points, build failed): the older page and KMZ removed with a WARNING; the page failing: a WARNING (never ERROR), the KMZ still moved in | same (f) | - |
 
 ### 2.4 Week-to-week change map
 

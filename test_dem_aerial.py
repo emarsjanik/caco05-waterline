@@ -21,24 +21,38 @@ WHAT.
      ScreenOverlay, the dates; each corner back to UTM within 0.5 m (in fact
      mm); under a few MB.
   d. no photo: exit 5, no page, a NOTE naming fetch_aerial.py, the KMZ still
-     written; a photo in another frame is no photo.
+     written; a photo in another frame, in latitude/longitude, that does not
+     say its frame (unless --photo-epsg), or that does not overlap the DEM is
+     no photo; a world file's frame from its .aux.xml; a PixelIsPoint GeoTIFF
+     placed half a pixel over; the page failing is a WARNING (never ERROR) and
+     the KMZ is still written.
   e. the fetch, with the network stood in for (fetch_aerial.http_get): the
      MassGIS tile path (a planted mark at a known UTM point on synthetic Web
      Mercator tiles lands on the right pixel of the UTM clip within 1 px), its
      .json (source, year, URL, licence, bbox, frame, pixel size), no second
      download while it is there, --refresh; MassGIS answering nothing ->
      NAIP's exportImage; nothing answering -> exit 2 with the reasons; only
-     coordinates and a generic User-Agent are sent.
+     coordinates and a generic User-Agent are sent. The area: a camera far
+     away on the same easting is not pulled in; EO lines with a '# comment'.
+     The tile level for 0.2 m pixels (19 at 42 N) and a 720 m area within
+     MAX_TILES; too many tiles -> a coarser level, not a failure; a tile that
+     times out is asked for again; a service that keeps timing out -> "try
+     again later" and the next source; a --refresh that falls back to NAIP
+     moves the earlier MassGIS photo to basemap/old/ so the new one is used.
   f. the cron (dry): the dem_aerial function, taken from the cron's text, run
      by bash with a stand-in dem_aerial.py: called once, on the 7-day DEM,
      after its GeoTIFF, inside the block run when its grids were written;
      both files moved into place, no scratch folder left; no photo -> the old
      page removed, a WARNING naming fetch_aerial.py, the KMZ kept; a failure
-     -> both removed, a WARNING; then once with the real dem_aerial.py.
+     -> both removed, a WARNING; the page failing -> the KMZ still moved in;
+     then once with the real dem_aerial.py (an empty basemap, whatever the
+     repository's own basemap/ holds). dem_aerial_drop: called wherever the
+     7-day DEM is not rebuilt; removes the old page and KMZ with a WARNING.
   g. Python 3.8 syntax of the new files.
 
 STATION FILES. None are read: the EO files are written in the temporary
-folder under their names.
+folder under their names, and every run is given them (--eo) and a basemap
+folder of its own.
 """
 
 import argparse
@@ -169,14 +183,19 @@ def synthetic_photo(x0, ytop, px, w, h):
     return img
 
 
-def write_geotiff_rgb(path, img, x0, ytop, px, epsg=EPSG):
+def write_geotiff_rgb(path, img, x0, ytop, px, epsg=EPSG, keys=None):
+    """A north-up GeoTIFF; `keys` (GeoKey id -> value) replaces the default projected-EPSG directory."""
     from PIL import Image, TiffImagePlugin
     ifd = TiffImagePlugin.ImageFileDirectory_v2()
     ifd[33550] = (float(px), float(px), 0.0)
     ifd.tagtype[33550] = 12
     ifd[33922] = (0.0, 0.0, 0.0, float(x0), float(ytop), 0.0)
     ifd.tagtype[33922] = 12
-    ifd[34735] = (1, 1, 0, 3, 1024, 0, 1, 1, 1025, 0, 1, 1, 3072, 0, 1, int(epsg))
+    keys = keys if keys is not None else {1024: 1, 1025: 1, 3072: int(epsg)}
+    gk = [1, 1, 0, len(keys)]
+    for k in sorted(keys):
+        gk += [k, 0, 1, int(keys[k])]
+    ifd[34735] = tuple(gk)
     ifd.tagtype[34735] = 3
     Image.fromarray(img).save(str(path), tiffinfo=ifd)
 
@@ -368,11 +387,93 @@ def test_page_kmz(tmp):
     bm3 = d / "basemap3"
     fetch_aerial.write_photo(bm3, src, img, x0, ytop, px, 32619, {"request": "test"}, ["test"])
     kz.unlink()
-    rc, out = run_main(dem_aerial.main, [str(stem), "--basemap", str(bm3)])
+    rc, out = run_main(dem_aerial.main, [str(stem), "--basemap", str(bm3), "--eo", eos[0]])
     check("a photo in another frame is no photo (exit 5, the reason printed)",
           rc == dem_aerial.EXIT_NO_PHOTO and "EPSG:32619" in out and not pg.exists(), out[-300:])
     rc, out = run_main(dem_aerial.main, [str(d / "missing")])
     check("no grids: exit 1, an ERROR", rc == 1 and "ERROR" in out, out)
+    test_photo_frames(d, stem, img, x0, ytop, px, eos)
+    test_page_failure(d, stem, bm2, eos)
+
+
+def no_photo_run(d, stem, eos, *extra):
+    rc, out = run_main(dem_aerial.main, [str(stem), "--basemap", str(d / "none"), "--eo", eos[0], "--no-kmz"]
+                       + list(extra))
+    return rc, out
+
+
+def test_photo_frames(d, stem, img, x0, ytop, px, eos):
+    """The photo's frame must be known and the DEM's; it must overlap the DEM."""
+    pg = Path(str(stem) + "_dem_aerial.png")
+    fr = d / "frames"
+    fr.mkdir()
+    # a GeoTIFF in latitude/longitude (ModelTypeGeographic, GeographicTypeGeoKey 4326)
+    write_geotiff_rgb(fr / "geo.tif", img, -69.97, 41.90, 1e-5, keys={1024: 2, 1025: 1, 2048: 4326})
+    rc, out = no_photo_run(d, stem, eos, "--photo", str(fr / "geo.tif"))
+    check("a GeoTIFF in latitude/longitude is no photo (exit 5, says so)",
+          rc == dem_aerial.EXIT_NO_PHOTO and "latitude/longitude" in out and not pg.exists(), out[-300:])
+    # a GeoTIFF with no projection key: its frame unknown -> no photo, unless --photo-epsg
+    write_geotiff_rgb(fr / "nokey.tif", img, x0, ytop, px, keys={1025: 1})
+    rc, out = no_photo_run(d, stem, eos, "--photo", str(fr / "nokey.tif"))
+    check("a GeoTIFF that does not say its frame is no photo; the NOTE names --photo-epsg",
+          rc == dem_aerial.EXIT_NO_PHOTO and "--photo-epsg" in out and not pg.exists(), out[-300:])
+    rc, out = no_photo_run(d, stem, eos, "--photo", str(fr / "nokey.tif"), "--photo-epsg", str(EPSG))
+    check("... and is used with --photo-epsg 6348", rc == 0 and pg.exists(), out[-300:])
+    pg.unlink() if pg.exists() else None
+    # a JPEG with a world file, no .json: the frame from its .aux.xml (MassGIS's own downloads: State Plane)
+    from PIL import Image
+    Image.fromarray(img).save(str(fr / "sp.jpg"), quality=90)
+    (fr / "sp.jgw").write_text(f"{px}\n0\n0\n{-px}\n{x0 + px / 2}\n{ytop - px / 2}\n")
+    (fr / "sp.jpg.aux.xml").write_text("<PAMDataset><SRS>EPSG:26986</SRS></PAMDataset>\n")
+    rc, out = no_photo_run(d, stem, eos, "--photo", str(fr / "sp.jpg"))
+    check("a world-file image whose .aux.xml says EPSG:26986 is no photo", rc == dem_aerial.EXIT_NO_PHOTO
+          and "EPSG:26986" in out and not pg.exists(), out[-300:])
+    wkt = ('PROJCS["NAD83(2011) / UTM zone 19N",GEOGCS["NAD83(2011)",AUTHORITY["EPSG","6318"]],'
+           'UNIT["metre",1],AUTHORITY["EPSG","6348"]]')
+    (fr / "sp.jpg.aux.xml").write_text("<PAMDataset><SRS>" + wkt.replace('"', "&quot;") + "</SRS></PAMDataset>\n")
+    rc, out = no_photo_run(d, stem, eos, "--photo", str(fr / "sp.jpg"))
+    check("... one whose .aux.xml WKT ends AUTHORITY[EPSG, 6348] is used", rc == 0 and pg.exists(), out[-300:])
+    pg.unlink() if pg.exists() else None
+    (fr / "sp.jpg.aux.xml").unlink()
+    rc, out = no_photo_run(d, stem, eos, "--photo", str(fr / "sp.jpg"))
+    check("... and one with no frame at all is no photo", rc == dem_aerial.EXIT_NO_PHOTO and not pg.exists(),
+          out[-300:])
+    # a photo in the right frame, 5 km away from the DEM
+    write_geotiff_rgb(fr / "far.tif", img, x0 + 5000, ytop, px)
+    rc, out = no_photo_run(d, stem, eos, "--photo", str(fr / "far.tif"))
+    check("a photo that does not overlap the DEM is no photo (not a plain grey page naming it)",
+          rc == dem_aerial.EXIT_NO_PHOTO and "does not overlap" in out and not pg.exists(), out[-300:])
+    # PixelIsPoint: the tie point is the upper-left pixel's centre
+    write_geotiff_rgb(fr / "point.tif", img, x0 + px / 2, ytop - px / 2, px, keys={1024: 1, 1025: 2, 3072: EPSG})
+    ph = dem_aerial.load_photo(fr / "point.tif")
+    check("a PixelIsPoint GeoTIFF is placed by its corner (tie - half a pixel)",
+          abs(ph["x0"] - x0) < 1e-6 and abs(ph["ytop"] - ytop) < 1e-6 and ph["epsg"] == EPSG,
+          (ph["x0"] - x0, ph["ytop"] - ytop))
+    d_ = dem_aerial.load_dem(stem)
+    ph2 = dem_aerial.load_photo(fr / "nokey.tif", EPSG)
+    _, _, caps = dem_aerial.page_text(d_, ph2, [], "", [], "X", EPSG, None, 0.64, True)
+    check("the page's caption says the lines may sit a metre or so off the photo", "a metre or so" in caps[0],
+          caps[0])
+
+
+def test_page_failure(d, stem, bm2, eos):
+    """The page failing: a WARNING (station_status reads ERROR as ALERT), exit 1, the KMZ still written."""
+    pg, kz = Path(str(stem) + "_dem_aerial.png"), Path(str(stem) + "_dem.kmz")
+    for p in (pg, kz):
+        if p.exists():
+            p.unlink()
+    real = dem_aerial.draw_page
+
+    def boom(*a, **k):
+        raise RuntimeError("test: the page fails")
+    dem_aerial.draw_page = boom
+    try:
+        rc, out = run_main(dem_aerial.main, [str(stem), "--basemap", str(bm2), "--eo", eos[0], "--eo", eos[1]])
+    finally:
+        dem_aerial.draw_page = real
+    check("the page failing: exit 1, a WARNING and no ERROR line, the KMZ still written",
+          rc == 1 and "WARNING: aerial page NOT drawn" in out and "ERROR" not in out and kz.exists()
+          and not pg.exists(), out[-400:])
 
 
 # ---------------------------------------------------------------------
@@ -382,8 +483,10 @@ def test_page_kmz(tmp):
 class FakeNet:
     """Stands in for fetch_aerial.http_get: Web Mercator tiles of a synthetic photo, or an exportImage."""
 
-    def __init__(self, tiles=True, image=True, level=19):
+    def __init__(self, tiles=True, image=True, level=19, flaky=None, dead=False, tile_404=False):
         self.tiles, self.image, self.level = tiles, image, level
+        self.flaky = dict(flaky or {})     # tile (row, col) -> times it times out before it answers; -1 always
+        self.dead, self.tile_404 = dead, tile_404
         self.calls = []
         self.origin = (-20037508.342787, 20037508.342787)
         self.res0 = 156543.03392800014
@@ -422,7 +525,18 @@ class FakeNet:
                                    "copyrightText": "MassGIS",
                                    "serviceDescription": "Imagery flown in April 2023, 15 cm."}).encode()
             m = re.search(r"/tile/(\d+)/(\d+)/(\d+)$", url)
-            return self.tile(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+            lvl, row, col = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            if self.tile_404:
+                e = fetch_aerial.FetchError("HTTP 404")
+                e.code = 404
+                raise e
+            if self.dead or self.flaky.get((row, col), 0) != 0:
+                if self.flaky.get((row, col), 0) > 0:
+                    self.flaky[(row, col)] -= 1
+                e = fetch_aerial.FetchError("tiles.arcgis.com: timed out (test)")
+                e.transient = True
+                raise e
+            return self.tile(lvl, row, col)
         if "nationalmap.gov" in url and self.image:
             if url.endswith("?f=json"):
                 return json.dumps({"bandCount": 4, "copyrightText": "USDA"}).encode()
@@ -506,16 +620,121 @@ def test_fetch(tmp):
               b[0] <= min(de[0], CAM[0]) - 79 and b[2] >= de[2] + 79 and b[1] <= min(de[1], CAM[1]) - 79
               and b[3] >= de[3] + 79, (b, de))
 
-        fetch_aerial.http_get = FakeNet(tiles=False, image=False)
+        def offline(url, timeout=None):                # as urllib fails with no network: transient, no code
+            e = fetch_aerial.FetchError(f"{url.split('/')[2]}: network unreachable (test)")
+            e.transient = True
+            raise e
+        fetch_aerial.http_get = offline
         rc, out = run_main(fetch_aerial.main, ["--dir", str(d / "bm3"), "--bbox", bb])
         check("nothing answering (no network): exit 2, the reason for each source, what still works",
               rc == 2 and out.count("network unreachable") >= 4 and "Nothing else depends on it" in out
-              and not (d / "bm3").exists() or not list((d / "bm3").glob("*.json")), out[-500:])
+              and (not (d / "bm3").exists() or not list((d / "bm3").glob("*.json"))), out[-500:])
         rc, out = run_main(fetch_aerial.main, ["--dir", str(d / "bm4"), "--bbox", bb, "--dry-run"])
         check("--dry-run lists the services and fetches nothing", rc == 0 and "dry run" in out
               and "orthos2023" in out and "USGSNAIPImagery" in out, out)
+        test_fetch_more(d, stem, eos, bb)
     finally:
         fetch_aerial.http_get = real
+
+
+def red_error_px(folder):
+    ph, _ = dem_aerial.find_photo(folder, EPSG)
+    a = ph["rgb"].astype(int)
+    m = (a[..., 0] > 170) & (a[..., 1] < 90) & (a[..., 2] < 90)
+    ys, xs = np.nonzero(m)
+    if not len(xs):
+        return 99.0, ph
+    cE = ph["x0"] + (xs.mean() + 0.5) * ph["px"]
+    cN = ph["ytop"] - (ys.mean() + 0.5) * ph["px"]
+    return float(np.hypot(cE - FEATURE[0], cN - FEATURE[1]) / ph["px"]), ph
+
+
+def test_fetch_more(d, stem, eos, bb):
+    # the area: only this site's cameras (both offsets small, not either)
+    far = d / "far_EO.yaml"
+    far.write_text(f"x: {CAM[0]}\ny: {CAM[1] + 40000}\nz: 10\n")
+    near = d / "near_EO.yaml"
+    near.write_text(f"x: {CAM[0] - 30}   # easting, m\ny: {CAM[1] - 40}  # northing\n# a comment line\nz: 10\n")
+    box, used = fetch_aerial.area([str(stem)], [str(far), str(near)], 80.0)
+    de = fetch_aerial.dem_extent(stem)
+    check("the area: a camera 40 km away on the same easting is not pulled in; one 50 m off is",
+          box[3] - box[1] < 1000 and abs(box[0] - (min(de[0], CAM[0] - 30) - 80)) < 1e-6
+          and abs(box[1] - (min(de[1], CAM[1] - 40) - 80)) < 1e-6, box)
+    v = fetch_aerial.read_eo(near)
+    check("EO lines with a trailing '# comment' are read (georectify.py's rule)",
+          v and v["x"] == CAM[0] - 30 and v["y"] == CAM[1] - 40, v)
+
+    waits = fetch_aerial.RETRY_WAIT_S
+    fetch_aerial.RETRY_WAIT_S = (0.0, 0.0)
+    try:
+        # the tile level for 0.2 m pixels, and a 720 m area within MAX_TILES (tiles all 404: nothing resampled)
+        net = FakeNet(tile_404=True)
+        fetch_aerial.http_get = net
+        cx, cy = CAM
+        big = f"{cx - 360},{cy - 360},{cx + 360},{cy + 360}"
+        rc, out = run_main(fetch_aerial.main, ["--dir", str(d / "bm5"), "--bbox", big, "--source", "massgis_2023"])
+        m = re.search(r"level (\d+) \(([\d.]+) m on the ground\), (\d+) tiles", out)
+        check("0.2 m pixels at 42 N: tile level 19 (0.22 m), a 720 x 720 m area within MAX_TILES",
+              m and int(m.group(1)) == 19 and int(m.group(3)) <= fetch_aerial.MAX_TILES
+              and "more than" not in out, out[-400:])
+        # too many tiles: a coarser level and larger pixels, not a failure
+        mt = fetch_aerial.MAX_TILES
+        fetch_aerial.MAX_TILES = 4
+        try:
+            fetch_aerial.http_get = FakeNet()
+            rc, out = run_main(fetch_aerial.main, ["--dir", str(d / "bm6"), "--bbox", bb, "--pixel", "0.25"])
+        finally:
+            fetch_aerial.MAX_TILES = mt
+        j6 = d / "bm6" / "aerial_massgis_2023.json"
+        rec = json.loads(j6.read_text()) if j6.exists() else {}
+        err, ph = red_error_px(d / "bm6") if rec else (99.0, None)
+        check("more tiles than MAX_TILES: a coarser level, larger pixels, MassGIS still used, the mark within 1 px",
+              rc == 0 and rec.get("tile_level", 99) < 19 and rec.get("pixel_m", 0) > 0.25 and rec.get("tiles", 99) <= 4
+              and err <= 1.0, (out[-400:], rec.get("tile_level"), rec.get("pixel_m"), err))
+        # a tile that times out twice is asked for again and arrives
+        probe = FakeNet()
+        fetch_aerial.http_get = probe
+        run_main(fetch_aerial.main, ["--dir", str(d / "bm_probe"), "--bbox", bb, "--pixel", "0.25"])
+        tl = [tuple(int(x) for x in re.search(r"/tile/\d+/(\d+)/(\d+)$", u).groups())
+              for u in probe.calls if "/tile/" in u]
+        mid = tl[len(tl) // 2]
+        net = FakeNet(flaky={mid: 2})
+        fetch_aerial.http_get = net
+        rc, out = run_main(fetch_aerial.main, ["--dir", str(d / "bm7"), "--bbox", bb, "--pixel", "0.25"])
+        j = d / "bm7" / "aerial_massgis_2023.json"
+        rec = json.loads(j.read_text()) if j.exists() else {}
+        n_mid = sum(1 for u in net.calls if u.endswith(f"/{mid[0]}/{mid[1]}"))
+        check("a tile that times out twice is asked for again (3 tries) and the MassGIS photo is whole",
+              rc == 0 and rec.get("source") == "massgis_2023" and n_mid == 3 and rec.get("tiles_failed") == 0
+              and rec.get("covered_share") == 1.0, (out[-300:], n_mid, rec.get("tiles_failed")))
+        # a tile that never answers: counted as failed (a NOTE), the photo kept when it still covers the area
+        net = FakeNet(flaky={tl[0]: -1})
+        fetch_aerial.http_get = net
+        rc, out = run_main(fetch_aerial.main, ["--dir", str(d / "bm8"), "--bbox", bb, "--pixel", "0.25"])
+        j = d / "bm8" / "aerial_massgis_2023.json"
+        rec = json.loads(j.read_text()) if j.exists() else {}
+        check("a tile that never answers: a NOTE, counted (tiles_failed 1), not a reason to drop MassGIS",
+              "NOTE: 1 tile(s) failed to download" in out and (rc == 0 and rec.get("tiles_failed") == 1
+                                                               or "try again later" in out), out[-400:])
+        # the service timing out on every tile: stops asking, says try later, the next source is used
+        net = FakeNet(dead=True)
+        fetch_aerial.http_get = net
+        rc, out = run_main(fetch_aerial.main, ["--dir", str(d / "bm9"), "--bbox", bb, "--pixel", "0.25"])
+        n_tiles = sum(1 for u in net.calls if "/tile/" in u)
+        check("every tile timing out: stops after 5 tiles (x 3 tries), says try again later, NAIP used",
+              rc == 0 and "try again later" in out and n_tiles == 5 * fetch_aerial.TILE_TRIES
+              and (d / "bm9" / "aerial_naip.json").exists(), (out[-400:], n_tiles))
+        # --refresh that falls back to NAIP: the earlier MassGIS photo moved to old/, the new one used
+        fetch_aerial.http_get = FakeNet(tiles=False)
+        rc, out = run_main(fetch_aerial.main, ["--dir", str(d / "bm"), "--bbox", bb, "--refresh"])
+        ph, _ = dem_aerial.find_photo(d / "bm", EPSG)
+        check("--refresh falling back to NAIP: the earlier MassGIS photo moved to old/, the NAIP one used",
+              rc == 0 and ph is not None and ph["rec"].get("source") == "naip"
+              and (d / "bm" / "old" / "aerial_massgis_2023.json").exists()
+              and (d / "bm" / "old" / "aerial_massgis_2023.jpg").exists()
+              and not list((d / "bm").glob("aerial_massgis_2023.*")), (out[-300:], ph and ph["rec"].get("source")))
+    finally:
+        fetch_aerial.RETRY_WAIT_S = waits
 
 
 # ---------------------------------------------------------------------
@@ -537,6 +756,9 @@ if mode == "fail":
     open(os.path.join(out, stem + "_dem_aerial.png"), "w").write("half")
     sys.exit(1)
 open(os.path.join(out, stem + "_dem.kmz"), "w").write("kmz " + mode)
+if mode == "pagefail":
+    print("WARNING: aerial page NOT drawn (test)")
+    sys.exit(1)
 if mode == "nophoto":
     print("NOTE: aerial page NOT drawn: no aerial photo in basemap (run once: python3 fetch_aerial.py)")
     sys.exit(5)
@@ -544,11 +766,20 @@ open(os.path.join(out, stem + "_dem_aerial.png"), "w").write("png " + mode)
 '''
 
 
-def run_fn(base, stem, mode, real_base=None):
+def run_fn(base, stem, mode, real_base=None, call=None, extra=""):
+    """Runs the cron's dem_aerial (or `call`, with the cron's dem_aerial_drop) in bash. With real_base (the
+    repository), the real dem_aerial.py runs, given an empty basemap folder of the test's own instead of
+    $BASE/basemap: on the NUC the repository's basemap/ holds the fetched photo."""
+    fn = function_text("dem_aerial") + function_text("dem_aerial_drop")
+    if real_base:
+        empty = Path(base) / "empty_basemap"
+        empty.mkdir(exist_ok=True)
+        assert fn.count('--basemap "$BASE/basemap"') == 1
+        fn = fn.replace('--basemap "$BASE/basemap"', f'--basemap "{empty}"')
     script = (f'BASE="{real_base or base}"\nLOG="{base}/cron.log"\nGROUND="{base}/contour_points_ground.csv"\n'
               f'CAL="{base}/calibration"\nCAL_EO_C1="CACO05_c1_20251113_EO-CV.yaml"\n'
-              f'CAL_EO_C2="CACO05_c2_20251113_EO-CV.yaml"\n'
-              'log() { echo "LOG $*" >> "$LOG"; }\n' + function_text("dem_aerial") + f'dem_aerial "{stem}"\n')
+              f'CAL_EO_C2="CACO05_c2_20251113_EO-CV.yaml"\n' + extra +
+              'log() { echo "LOG $*" >> "$LOG"; }\n' + fn + (call or f'dem_aerial "{stem}"') + "\n")
     bindir = Path(base) / "bin"
     bindir.mkdir(exist_ok=True)
     if not (bindir / "python3").exists():
@@ -589,15 +820,55 @@ def test_cron(tmp):
           and "LOG Google Earth file written: dem_intertidal_7day_dem.kmz" in log
           and not list(base.glob(".aerial.*")), (rc, out, log))
     rc, out, log = run_fn(base, stem, "nophoto")
-    check("no photo: the old page removed, a WARNING naming fetch_aerial.py, the KMZ replaced",
+    check("no photo: the old page removed, a WARNING naming fetch_aerial.py (and --refresh), the KMZ replaced",
           rc == 0 and not png.exists() and kmz.read_text() == "kmz nophoto"
-          and re.search(r"LOG WARNING: aerial page NOT drawn: no aerial photo .*python3 fetch_aerial\.py", log)
+          and re.search(r"LOG WARNING: aerial page NOT drawn: no usable aerial photo .*see the NOTE above.*"
+                        r"python3 fetch_aerial\.py, with --refresh", log)
           and not list(base.glob(".aerial.*")), (rc, log))
     run_fn(base, stem, "ok")
     rc, out, log = run_fn(base, stem, "fail")
     check("a failure: both old files removed (a half-written page never moved), WARNINGs, no scratch folder",
           rc == 0 and not png.exists() and not kmz.exists() and "LOG WARNING: aerial page NOT drawn" in log
           and "LOG WARNING: Google Earth file NOT written" in log and not list(base.glob(".aerial.*")), (rc, log))
+    run_fn(base, stem, "ok")
+    rc, out, log = run_fn(base, stem, "pagefail")
+    check("the page failing (exit 1, the KMZ written): the old page removed, the new KMZ moved in",
+          rc == 0 and not png.exists() and kmz.exists() and kmz.read_text() == "kmz pagefail"
+          and "LOG WARNING: aerial page NOT drawn"
+          in log and "LOG Google Earth file written" in log and not list(base.glob(".aerial.*")), (rc, log))
+
+    # the 7-day DEM not rebuilt: dem_aerial_drop, wherever that happens
+    drop = function_text("dem_aerial_drop")
+    check("the cron defines dem_aerial_drop", bool(drop))
+    i6 = CRON.find('if [ "$DEM_ENABLE" != "1" ]; then')
+    spots = [
+        ("DEM stage disabled", 'log "DEM stage disabled (DEM_ENABLE=$DEM_ENABLE)"'),
+        ("no calibration", 'log "ERROR: calibration not found in $CAL -- skipping georectification and DEM."'),
+        ("georectification failed", 'log "ERROR: georectification failed -- DEM not rebuilt."'),
+        ("no waterline points", 'log "WARNING: window DEM not built: no waterline points left'),
+        ("its build failed", 'log "WARNING: window DEM build failed (see above)"'),
+    ]
+    missing = []
+    for why, anchor in spots:
+        k = CRON.find(anchor, i6)
+        nxt = CRON[k:CRON.find("\n", CRON.find("\n", k) + 1)]
+        if k < 0 or f'dem_aerial_drop "{why}"' not in nxt:
+            missing.append(why)
+    check("dem_aerial_drop runs wherever the 7-day DEM is not rebuilt (disabled, no calibration, georectification "
+          "failed, no points, build failed)", not missing and len(re.findall(r"^\s*dem_aerial_drop ", CRON, re.M)) == 5,
+          missing)
+    run_fn(base, stem, "ok")
+    ext = f'DEM_STEM="{base}/dem_intertidal"\nDEM_WINDOW_DAYS=7\n'
+    rc, out, log = run_fn(base, stem, "ok", call='dem_aerial_drop "no waterline points"', extra=ext)
+    check("dem_aerial_drop: the old page and KMZ removed, a WARNING naming both",
+          rc == 0 and not png.exists() and not kmz.exists() and "LOG WARNING: the 7-day DEM was not rebuilt (no "
+          "waterline points): removed the older dem_intertidal_7day_dem_aerial.png dem_intertidal_7day_dem.kmz" in log,
+          (rc, out, log))
+    rc, out, log = run_fn(base, stem, "ok", call='dem_aerial_drop "x"', extra=ext)
+    check("... nothing there: nothing logged (no WARNING on every run)", rc == 0 and log == "", (rc, out, log))
+    rc, out, log = run_fn(base, stem, "ok", call='set -u; dem_aerial_drop "x"',
+                          extra=f'DEM_STEM="{base}/dem_intertidal"\nDEM_WINDOW_DAYS=""\n')
+    check("... no window DEM configured: nothing done", rc == 0 and log == "", (rc, out, log))
 
     # once for real: the repository's dem_aerial.py on synthetic grids, no photo
     real = Path(tmp) / "cron_real"
@@ -606,7 +877,8 @@ def test_cron(tmp):
     rc, out, log = run_fn(real, stem, "x", real_base=HERE)
     check("the real dem_aerial.py from the cron's function: no photo -> the KMZ, a WARNING, no page",
           rc == 0 and Path(str(stem) + "_dem.kmz").exists() and not Path(str(stem) + "_dem_aerial.png").exists()
-          and "LOG WARNING: aerial page NOT drawn: no aerial photo" in log, (rc, out, log))
+          and "LOG WARNING: aerial page NOT drawn: no usable aerial photo" in log, (rc, out, log))
+    check("... and no ERROR line from it (station_status.py reads ERROR as ALERT)", "ERROR" not in log, log)
 
 
 def test_py38():

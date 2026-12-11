@@ -22,7 +22,10 @@ covers the area wins):
      ArcGIS Online tile services (Web Mercator tiles, owner id
      hGdibHYSPO59RG1h). The tiles are mosaicked and resampled (bilinear)
      onto the DEM's UTM grid. MassGIS data are free to use; MassGIS asks for
-     credit (below). Massachusetts only.
+     credit (below). Massachusetts only. Tile level 19 for 0.2 m pixels;
+     more than MAX_TILES tiles: a coarser level and larger pixels. A tile
+     that times out or meets a server error is asked for 3 times; a year is
+     given up only when less than 70% of the area arrives.
   2. USDA NAIP (the National Agriculture Imagery Program, ~0.6 m, summer),
      from the USGS National Map image service, exportImage in the DEM's
      frame. Public domain (a U.S. Government work). Every US state.
@@ -42,7 +45,8 @@ WHAT IS WRITTEN (basemap/, ~1-5 MB):
   aerial_<source>.jpg.aux.xml  its frame for GDAL/QGIS (EPSG code)
   aerial_<source>.json       source, year, service URL, licence and credit,
                              bounding box, frame, pixel size, fetched_utc
-<source> is e.g. massgis_2023 or naip.
+<source> is e.g. massgis_2023 or naip. A photo of another source already
+there (an earlier fetch) is moved to basemap/old/, so the new one is used.
 
 THE AREA. The cells with data of the DEMs beside the scripts
 (dem_intertidal, dem_intertidal_7day) and the cameras (the live EO files,
@@ -63,6 +67,7 @@ Usage:
 """
 
 import argparse
+import http.client
 import io
 import json
 import math
@@ -88,6 +93,10 @@ EO_FILE = "CACO05_{cam}_20251113_EO-CV.yaml"          # the cron's live EO files
 USER_AGENT = "coastal-camera-basemap/1.0 (python urllib)"
 TIMEOUT_S = 30
 MAX_TILES = 600
+TILE_TRIES = 3                       # a tile that times out or meets a server error is asked for again ...
+RETRY_WAIT_S = (2.0, 6.0)            # ... after these pauses (s); still failing: a missing tile
+TRANSIENT_HTTP = (408, 429, 500, 502, 503, 504)
+LEVEL_SLACK = 1.5                    # a tile level up to 1.5 x coarser than the output pixel is fine enough
 MAX_PIXELS = 16e6
 JPEG_QUALITY = 85
 MAX_BYTES = 5.0e6
@@ -138,10 +147,33 @@ def http_get(url, timeout=TIMEOUT_S):
     except urllib.error.HTTPError as exc:
         err = FetchError(f"HTTP {exc.code} from {urllib.parse.urlsplit(url).netloc}")
         err.code = exc.code
+        err.transient = exc.code in TRANSIENT_HTTP
         raise err
-    except (urllib.error.URLError, OSError, ValueError) as exc:
+    except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as exc:
         reason = getattr(exc, "reason", exc)
-        raise FetchError(f"{urllib.parse.urlsplit(url).netloc}: {reason}")
+        err = FetchError(f"{urllib.parse.urlsplit(url).netloc}: {reason}")
+        err.transient = not isinstance(exc, ValueError)        # timeout, reset, refused, cut short
+        raise err
+
+
+def is_transient(exc):
+    """A failure worth asking again for: a timeout, a dropped connection, HTTP 408/429/5xx."""
+    code = getattr(exc, "code", None)
+    if code is not None:
+        return code in TRANSIENT_HTTP
+    return bool(getattr(exc, "transient", False))
+
+
+def get_tile_bytes(url, tries=None):
+    """http_get with up to TILE_TRIES attempts, pausing RETRY_WAIT_S between them, for transient failures only."""
+    tries = tries or TILE_TRIES
+    for k in range(tries):
+        try:
+            return http_get(url)
+        except FetchError as exc:
+            if not is_transient(exc) or k == tries - 1:
+                raise
+            time.sleep(RETRY_WAIT_S[min(k, len(RETRY_WAIT_S) - 1)])
 
 
 def get_json(url):
@@ -171,16 +203,22 @@ def decode_image(data):
 # ---------------------------------------------------------------------
 
 def read_eo(path):
-    """{x, y, z, azimuth, ...} (m, deg) from a camera's EO file ('key: value' lines, georectify.py's format), or
-    None when the file is missing or has no x and y."""
+    """{x, y, z, azimuth, ...} (m, deg) from a camera's EO file, or None when the file is missing or has no x and
+    y. georectify.py's reading rule (read_simple_yaml): 'key: value', a '# comment' after it or on its own
+    line, values that are not numbers ignored."""
     try:
         vals = {}
         for line in Path(path).read_text().splitlines():
-            m = re.match(r"^\s*([A-Za-z_]+)\s*:\s*([-+0-9.eE]+)\s*$", line)
-            if m:
-                vals[m.group(1).lower()] = float(m.group(2))
+            line = line.strip()
+            if not line or line.startswith("#") or ":" not in line:
+                continue
+            key, _, rest = line.partition(":")
+            try:
+                vals[key.strip().lower()] = float(rest.split("#")[0].strip())
+            except ValueError:
+                continue
         return vals if "x" in vals and "y" in vals else None
-    except (OSError, ValueError):
+    except (OSError, UnicodeDecodeError):
         return None
 
 
@@ -234,7 +272,7 @@ def area(stems, eo_files, margin):
         x0, y0 = min(b[0] for b in boxes), min(b[1] for b in boxes)
         x1, y1 = max(b[2] for b in boxes), max(b[3] for b in boxes)
         for cx, cy in cams:
-            if min(abs(cx - (x0 + x1) / 2), abs(cy - (y0 + y1) / 2)) < 1000:   # this site's cameras only
+            if math.hypot(cx - (x0 + x1) / 2, cy - (y0 + y1) / 2) < 1000:      # this site's cameras only
                 x0, y0, x1, y1 = min(x0, cx), min(y0, cy), max(x1, cx), max(y1, cy)
         used += [Path(p).name for p in eo_files if read_eo_xy(p)]
         return (x0 - margin, y0 - margin, x1 + margin, y1 + margin), used
@@ -282,16 +320,22 @@ def bilinear(img, valid, gx, gy):
     fx, fy = (x - i0)[..., None], (y - j0)[..., None]
     i0c, i1c = np.clip(i0, 0, W - 1), np.clip(i0 + 1, 0, W - 1)
     j0c, j1c = np.clip(j0, 0, H - 1), np.clip(j0 + 1, 0, H - 1)
-    f = img.astype(np.float32)
-    out = (f[j0c, i0c] * (1 - fx) * (1 - fy) + f[j0c, i1c] * fx * (1 - fy)
-           + f[j1c, i0c] * (1 - fx) * fy + f[j1c, i1c] * fx * fy)
+
+    def at(j, i):                                     # gathers this chunk only (not the whole mosaic as float)
+        return img[j, i].astype(np.float32)
+    out = (at(j0c, i0c) * (1 - fx) * (1 - fy) + at(j0c, i1c) * fx * (1 - fy)
+           + at(j1c, i0c) * (1 - fx) * fy + at(j1c, i1c) * fx * fy)
     inside = (gx >= 0) & (gx <= W) & (gy >= 0) & (gy <= H)
     ok = inside & valid[j0c, i0c] & valid[j1c, i1c] & valid[j0c, i1c] & valid[j1c, i0c]
     return np.clip(out + 0.5, 0, 255).astype(np.uint8), ok
 
 
 def fetch_tiles(src, bbox, px, epsg, say=print, pause=0.05):
-    """A Web Mercator tile service (ArcGIS MapServer tiles) resampled onto the UTM grid. -> (rgb, meta)."""
+    """A Web Mercator tile service (ArcGIS MapServer tiles) resampled onto the UTM grid. -> (rgb, meta); meta
+    holds the clip's x0, ytop and pixel_m (px, or larger when the area needs a coarser tile level).
+    The level: the coarsest whose ground resolution is at most LEVEL_SLACK x px (0.2 m pixels at 42 N: level
+    19, 0.22 m); while that needs more than MAX_TILES tiles, the next coarser one, the pixel growing with it.
+    A tile that times out or meets a server error is asked for TILE_TRIES times, then counted as missing."""
     info = get_json(src["url"] + "?f=json")
     ti = info.get("tileInfo") or {}
     sr = (ti.get("spatialReference") or {})
@@ -302,13 +346,37 @@ def fetch_tiles(src, bbox, px, epsg, say=print, pause=0.05):
         raise FetchError("the service lists no tile levels")
     tw, th = int(ti.get("cols", 256)), int(ti.get("rows", 256))
     ox, oy = float(ti["origin"]["x"]), float(ti["origin"]["y"])
-    (x0, y0, x1, y1), W, H = snap(bbox, px)
+    (x0, y0, x1, y1), _, _ = snap(bbox, px)
     lon_c, lat_c = geo_utm.utm_to_lonlat((x0 + x1) / 2, (y0 + y1) / 2, epsg)
     coslat = math.cos(math.radians(float(lat_c)))
-    # the coarsest level at least as fine as the output pixel (ground resolution = resolution x cos(lat))
-    fine = [d for d in lods if d["resolution"] * coslat <= px * 1.001]
-    lod = fine[0] if fine else lods[-1]
+    sx, sy = np.meshgrid(np.linspace(bbox[0], bbox[2], 21), np.linspace(bbox[1], bbox[3], 21))
+    slon, slat = geo_utm.utm_to_lonlat(sx, sy, epsg)
+    smx, smy = geo_utm.lonlat_to_mercator(slon, slat)
+
+    def tiles_at(d):
+        r_ = float(d["resolution"])
+        gx_, gy_ = (smx - ox) / r_, (oy - smy) / r_
+        cc = (int(np.floor(gx_.min() / tw)), int(np.floor(gx_.max() / tw)))
+        rr = (int(np.floor(gy_.min() / th)), int(np.floor(gy_.max() / th)))
+        return cc, rr, (cc[1] - cc[0] + 1) * (rr[1] - rr[0] + 1)
+
+    # ground resolution = resolution x cos(lat); the coarsest level fine enough for the pixel, else the finest
+    fine = [i for i, d in enumerate(lods) if d["resolution"] * coslat <= px * LEVEL_SLACK * 1.001]
+    k = fine[0] if fine else len(lods) - 1
+    (c0, c1), (r0, r1), n = tiles_at(lods[k])
+    first = (lods[k]["level"], n)
+    while n > MAX_TILES and k > 0:
+        k -= 1
+        (c0, c1), (r0, r1), n = tiles_at(lods[k])
+    if n > MAX_TILES:
+        raise FetchError(f"{n} tiles needed even at the coarsest level (more than {MAX_TILES}): a smaller area")
+    lod = lods[k]
     res = float(lod["resolution"])
+    if lod["level"] != first[0]:
+        px = max(px, round(res * coslat / LEVEL_SLACK, 3))
+        say(f"  level {first[0]} would need {first[1]} tiles (more than {MAX_TILES}): level {lod['level']}, "
+            f"{px:.2f} m pixels")
+    (x0, y0, x1, y1), W, H = snap(bbox, px)
 
     def tile_xy(E, N):
         lon, lat = geo_utm.utm_to_lonlat(E, N, epsg)
@@ -320,22 +388,26 @@ def fetch_tiles(src, bbox, px, epsg, say=print, pause=0.05):
     c0, c1 = int(np.floor(gx.min() / tw)), int(np.floor(gx.max() / tw))
     r0, r1 = int(np.floor(gy.min() / th)), int(np.floor(gy.max() / th))
     n = (c1 - c0 + 1) * (r1 - r0 + 1)
-    if n > MAX_TILES:
-        raise FetchError(f"{n} tiles needed (more than {MAX_TILES}): a smaller area or a larger --pixel")
     say(f"  level {lod['level']} ({res * coslat:.3f} m on the ground), {n} tiles")
     mosaic = np.zeros(((r1 - r0 + 1) * th, (c1 - c0 + 1) * tw, 3), np.uint8)
     valid = np.zeros(mosaic.shape[:2], bool)
-    missing, done = 0, 0
+    missing, done, failed, last_fail = 0, 0, 0, None
     for r in range(r0, r1 + 1):
         for c in range(c0, c1 + 1):
             url = f"{src['url']}/tile/{lod['level']}/{r}/{c}"
             try:
-                img = decode_image(http_get(url))
+                img = decode_image(get_tile_bytes(url))
             except FetchError as exc:
                 if getattr(exc, "code", None) in (404, 400) or "not an image" in str(exc):
                     missing += 1
                     continue
-                raise
+                if not is_transient(exc):
+                    raise
+                failed += 1                                # timed out / server error, TILE_TRIES times
+                last_fail = exc
+                if done == 0 and failed >= 5:              # the service is down, not one tile: stop asking
+                    raise FetchError(f"the first {failed} tiles failed to download ({exc}); try again later")
+                continue
             if img.shape[0] != th or img.shape[1] != tw:
                 missing += 1
                 continue
@@ -344,6 +416,8 @@ def fetch_tiles(src, bbox, px, epsg, say=print, pause=0.05):
             done += 1
             if pause:
                 time.sleep(pause)
+    if failed:
+        say(f"  NOTE: {failed} tile(s) failed to download after {TILE_TRIES} tries ({last_fail})")
     if done == 0:
         raise FetchError(f"no tile of the area is served ({missing} missing): the service does not cover it")
     out = np.zeros((H, W, 3), np.uint8)
@@ -358,10 +432,14 @@ def fetch_tiles(src, bbox, px, epsg, say=print, pause=0.05):
         out[j:j + len(ys)], ok[j:j + len(ys)] = rgb, k
     share = ok.mean()
     if share < 0.7:
+        if failed:
+            raise FetchError(f"only {100 * share:.0f}% of the area downloaded: {failed} tile(s) failed (timeouts or "
+                             f"server errors, not missing from the service); try again later")
         raise FetchError(f"the service covers only {100 * share:.0f}% of the area")
     out[~ok] = 230
     meta = {"request": f"{src['url']}/tile/{{level}}/{{row}}/{{col}}", "tile_level": int(lod["level"]),
             "tile_resolution_m": round(res * coslat, 4), "tiles": n, "tiles_missing": missing,
+            "tiles_failed": failed, "x0": x0, "ytop": y1, "pixel_m": px,
             "covered_share": round(float(share), 4), "resampling": "bilinear, Web Mercator tiles -> UTM grid",
             "copyright_text": plain(info.get("copyrightText")),
             "service_description": plain(info.get("serviceDescription") or info.get("description")),
@@ -507,13 +585,34 @@ def write_photo(folder, src, img, x0, ytop, px, epsg, meta, used):
                          "taken in the grid's datum (" + geo_utm.DATUM_NOTE + ")" if src["kind"] == "tiles"
                          else "placed as the service publishes it, in the grid's frame",
            **{k: meta[k] for k in ("tile_level", "tile_resolution_m", "tiles", "tiles_missing", "covered_share",
-                                   "resampling", "served_epsg") if k in meta}}
+                                   "tiles_failed", "resampling", "served_epsg") if k in meta}}
     files[folder / (stem + ".json")] = (json.dumps(rec, indent=1) + "\n").encode()
     for path, data in files.items():
         tmp = path.with_name(path.name + ".part")
         tmp.write_bytes(data)
         os.replace(str(tmp), str(path))
     return folder / (stem + ".json"), rec
+
+
+def retire_others(folder, keep_source, say=print):
+    """Moves the photos of other sources (an earlier fetch) into <folder>/old/, so the one just fetched is the
+    one used: photo_records prefers MassGIS to NAIP, and a --refresh that fell back to NAIP must not leave an
+    older MassGIS photo in front of it. Nothing is deleted. -> the names moved."""
+    folder = Path(folder)
+    moved = []
+    for jp, rec in photo_records(folder):
+        if rec.get("source") == keep_source:
+            continue
+        old = folder / "old"
+        old.mkdir(exist_ok=True)
+        stem = jp.stem
+        # the .json first: a half-moved set is then ignored (photo_records needs the .json and its image)
+        for f in [jp] + sorted(p for p in folder.glob(stem + ".*") if p != jp):
+            os.replace(str(f), str(old / f.name))
+        moved.append(rec.get("image") or stem)
+    if moved:
+        say(f"moved the earlier photo(s) {', '.join(moved)} to {folder / 'old'} (the new one is used)")
+    return moved
 
 
 # ---------------------------------------------------------------------
@@ -593,10 +692,9 @@ def main(argv=None):
         try:
             if s["kind"] == "tiles":
                 img, meta = fetch_tiles(s, bbox, px, epsg)
-                (x0, _, _, ytop), _, _ = snap(bbox, px)
             else:
                 img, meta = fetch_image(s, bbox, px, epsg)
-                x0, ytop, px = meta["x0"], meta["ytop"], meta["pixel_m"]
+            x0, ytop, px = meta["x0"], meta["ytop"], meta["pixel_m"]
         except FetchError as exc:
             print(f"  not used: {exc}")
             reasons.append(f"{s['id']}: {exc}")
@@ -606,6 +704,7 @@ def main(argv=None):
             reasons.append(f"{s['id']}: {exc.__class__.__name__}")
             continue
         jp, rec = write_photo(args.dir, s, img, x0, ytop, px, epsg, meta, used)
+        retire_others(args.dir, s["id"])
         print(f"wrote {Path(args.dir) / rec['image']}  ({rec['width']} x {rec['height']} px at {px:.2f} m, "
               f"{rec['bytes'] / 1e6:.1f} MB; year {rec['year'] or 'unknown'}"
               + (f", flown {rec['flown']}" if rec.get("flown") else "") + ")")
