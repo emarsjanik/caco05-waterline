@@ -513,6 +513,50 @@ dem_geotiff() {
     return 0
 }
 
+# The 7-day DEM over an aerial photo, and the same DEM for Google Earth (step
+# 6b, dem_aerial.py): <stem>_dem_aerial.png, drawn over the photo that
+# fetch_aerial.py keeps in basemap/ (MassGIS orthophoto, else USDA NAIP;
+# fetched ONCE, by hand: cd $BASE && python3 fetch_aerial.py), and
+# <stem>_dem.kmz (the DEM as a see-through overlay, contours and waterlines,
+# to open in Google Earth over its own imagery). Both are made in a scratch
+# folder beside the DEM and moved into place, so the email never attaches a
+# half-written file. A file not made this run is removed, with a WARNING: the
+# email then says it is missing instead of sending an older one. Without the
+# photo only the page is skipped (the KMZ needs none). The waterlines are the
+# ground file's ($GROUND), the cameras the live EO files ($CAL_EO_C1/_C2).
+dem_aerial() {
+    local stem="$1" dir png kmz tmp rc
+    dir="$(dirname "$stem")"
+    png="$(basename "$stem")_dem_aerial.png"
+    kmz="$(basename "$stem")_dem.kmz"
+    if ! tmp=$(mktemp -d "$dir/.aerial.XXXXXX"); then
+        rm -f "$dir/$png" "$dir/$kmz"
+        log "WARNING: aerial page and Google Earth file NOT written (no scratch folder beside $(basename "$stem"))"
+        return 0
+    fi
+    python3 "$BASE/dem_aerial.py" "$stem" --contours "$GROUND" --basemap "$BASE/basemap" \
+        --eo "$CAL/$CAL_EO_C1" ${CAL_EO_C2:+--eo "$CAL/$CAL_EO_C2"} --out-dir "$tmp" >> "$LOG" 2>&1
+    rc=$?
+    if [ $rc -eq 0 ] && [ -s "$tmp/$png" ] && mv -f "$tmp/$png" "$dir/$png"; then
+        log "aerial page written: $png"
+    else
+        rm -f "$dir/$png"
+        if [ $rc -eq 5 ]; then
+            log "WARNING: aerial page NOT drawn: no aerial photo in $BASE/basemap (run once: cd $BASE && python3 fetch_aerial.py); the DEM page, map and GeoTIFF are fine"
+        else
+            log "WARNING: aerial page NOT drawn (dem_aerial.py, see above); the DEM page, map and GeoTIFF are fine"
+        fi
+    fi
+    if { [ $rc -eq 0 ] || [ $rc -eq 5 ]; } && [ -s "$tmp/$kmz" ] && mv -f "$tmp/$kmz" "$dir/$kmz"; then
+        log "Google Earth file written: $kmz"
+    else
+        rm -f "$dir/$kmz"
+        log "WARNING: Google Earth file NOT written (dem_aerial.py, see above)"
+    fi
+    rm -rf "$tmp"
+    return 0
+}
+
 # The model-only DEM series (step 6c; only while SETUP_SOURCE is on): the
 # measured setups must stand on DEMs built with the MODEL's setup
 # (measured_setup.py, rule 2), so the contour, consistency, georectification
@@ -1176,6 +1220,8 @@ else
                         fi
                         # ... and the same DEM as a GeoTIFF, for the GPS daily email
                         dem_geotiff "${DEM_STEM}_${DEM_WINDOW_DAYS}day_dem.asc"
+                        # ... over the aerial photo (the email's), and for Google Earth (.kmz)
+                        dem_aerial "${DEM_STEM}_${DEM_WINDOW_DAYS}day"
                         if [ $win_rc -eq 0 ]; then
                             log "window DEM written: $(basename "$DEM_STEM")_${DEM_WINDOW_DAYS}day_dem.asc (+ dated copy in $DEM_SERIES)"
                         else

@@ -51,6 +51,8 @@ python3 test_dem_loess.py                        # ends "all loess DEM tests pas
 python3 test_partial_lines.py                    # ends "all partial-line tests passed" (section 2.9)
 python3 test_dem_diagnostics.py                  # ends "all DEM diagnostics tests passed"
 python3 test_dem_geotiff_cron.py                 # ends "all DEM GeoTIFF cron tests passed"
+python3 test_dem_aerial.py                       # ends "all aerial page tests passed" (section 2.3b)
+python3 fetch_aerial.py                          # ONCE: the aerial photo for the email's aerial page (section 2.3b)
 python3 test_owg_plots.py                        # ends "all wave-gauge plot tests passed"
 python3 test_georectify_uncertainty.py           # ends "all georectification uncertainty tests passed" (section 4.10)
 python3 test_calibrate_eo.py                     # ends "all calibrate_eo tests passed" (section 4.6c, a diagnostic)
@@ -432,6 +434,22 @@ each camera-day left out, how, its offsets and why; KNOWN CAVEATS: the WARNINGs,
 | Survey-date fixture builds 2025-01-23 and 2025-03-06 with the first iterative version (daytest-fix d28b5ec); 2025-03-06 rebuilt at the integrated code (651dffb, floor venv) | [SYNTH] | DEM grids byte-identical to the one-pass builds, comparisons unchanged; at the integrated code 2025-03-06's grids identical again (Mar lidar median -0.034 m, NMAD 0.057 m, n 1263; waterlines -0.026 m, n 119643); Mar gets the trend WARNING (c2 +0.066 to -0.093 m over 3-9 Mar, range 0.165 m with 4 Mar's +0.072, rho -0.96, the fixture's known detector drift) | `survey_products.py --date ... --output-root <fixture root>` | the README's WHAT WAS USED and KNOWN CAVEATS |
 | Run time | [SYNTH] | a synthetic year (730 camera-days, 668k samples, 167 left out) 68 s on Python 3.8 / numpy 1.17 (23 min for the first iterative version; 175 s CPU for the pre-PR one-pass code, 1-8 s for this PR's one pass); ~2.5 min of CPU at the station's density (1.5M samples). On the cron's whole-archive DEM the cost grows about as samples x days left out: seconds now; 52 weeks of real-week samples 25-163 s, 104 weeks with a seasonal +/-0.3 m swing 765 s (the old one pass ~370 s) [SYNTH, integration review round 1]. Before the archive is ~2 years old, cap the whole-archive DEM (e.g. its last N months) | `python3 test_dem_day_test.py --year` | the cron's run time |
 | What goes to Chris says each day's reason | [SYNTH] test | a refused take-back reads "within +/-0.15 m of the kept days, left out as taking them back would put a kept day over", never "off the rest"; README lines per day (how, offsets, why); WARNINGs among the caveats; a trend 'rests on' its trimmed end day only when `without.alone` is false | `python3 test_survey_products.py` (`test_day_test_record`), `python3 test_survey_compare.py` (`test_fix2`) | a built README |
+
+### 2.3b The 7-day DEM over an aerial photo, and in Google Earth (`dem_aerial.py`, `fetch_aerial.py`)
+
+**Claim.** After the 7-day DEM's page, map and GeoTIFF, the cron draws `dem_intertidal_7day_dem_aerial.png`
+(the DEM's cells see-through over an aerial photo with 0.5 m contours, beside the window's waterlines by
+camera; north up, UTM 19N) and writes `dem_intertidal_7day_dem.kmz` (the DEM for Google Earth). The photo is
+fetched once by hand (`python3 fetch_aerial.py`: MassGIS orthophotos, else USDA NAIP) into `basemap/`;
+without it only the page is skipped, with a WARNING. Nothing else in the cron changes. docs/DEM_AERIAL.md has
+the details, the licences and the one-line change for the GPS daily email.
+
+| what | data | number | reproduce here | check on the NUC |
+|---|---|---|---|---|
+| Georegistration of the page | [SYNTH] test | a red square planted at a known UTM point in a synthetic GeoTIFF (and in the JPEG + world file fetch_aerial writes) lands within 1 px of where the axes put it, on both maps | `python3 test_dem_aerial.py` (b) | a landmark on the page (the stairs, the parking lot) where it is on the ground |
+| Web Mercator tiles onto the UTM grid | [SYNTH] test, network stood in for | a mark at a known UTM point on synthetic tiles lands within 1 px on the clip | same (e) | - |
+| KMZ corners | [SYNTH] test | each corner back in UTM within 0.5 m (the series round trip is under 1 mm; it agrees with the repository's independent forward series to 0.3 mm) | same (a, c) | open the .kmz in Google Earth: the DEM on the beach, within a metre or two |
+| The real fetch | not run here (the network to the services was closed) | - | - | `python3 fetch_aerial.py`: prints the service, year, size; `basemap/aerial_*.json` |
 
 ### 2.4 Week-to-week change map
 

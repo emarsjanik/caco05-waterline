@@ -25,7 +25,11 @@ station_calibration/
 *.png
 *.jpg
 *.asc
+*.kmz
 contour_points*.csv
+
+# The aerial photo fetch_aerial.py keeps (fetched once on the station; MassGIS / NAIP)
+basemap/
 
 # Scratch and experiments
 exp_snap/

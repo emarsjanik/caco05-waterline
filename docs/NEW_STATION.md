@@ -98,7 +98,9 @@ Do not use them at a new station. `TIMING_MODE` stays `legacy` there, and the fi
 The products of a stage-2 run, in `/mnt/I2Rgus_Data/waterline`: the waterline points
 (`contour_points_timex.csv`, `contour_points_ground.csv`), the 7- and 30-day elevation maps per camera
 (`elevation_map_<cam>_{7,30}day.png`), the whole-archive and 7-day DEMs (`dem_intertidal*`, with the 7-day
-DEM's map and GeoTIFF and its copy in `archive/dems/`), `station_status.txt` (no runup at a new station),
+DEM's map, GeoTIFF, Google Earth file and, once `python3 fetch_aerial.py` has fetched a photo of the
+station's area into `basemap/` (MassGIS in Massachusetts, else USDA NAIP; docs/DEM_AERIAL.md), its page over
+that photo, and its copy in `archive/dems/`), `station_status.txt` (no runup at a new station),
 and the
 **weekly frames** (`archive/weekly/`, docs/WEEKLY_FRAMES.md): every week (Monday to Sunday, UTC dates) a new
 DEM frame and waterline frame in one frozen look, and the two MP4 videos made from the final weeks
