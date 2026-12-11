@@ -515,6 +515,71 @@ dem_geotiff() {
     return 0
 }
 
+# The 7-day DEM over an aerial photo, and the same DEM for Google Earth (step
+# 6b, dem_aerial.py): <stem>_dem_aerial.png, drawn over the photo that
+# fetch_aerial.py keeps in basemap/ (MassGIS orthophoto, else USDA NAIP;
+# fetched ONCE, by hand: cd $BASE && python3 fetch_aerial.py), and
+# <stem>_dem.kmz (the DEM as a see-through overlay, contours and waterlines,
+# to open in Google Earth over its own imagery). Both are made in a scratch
+# folder beside the DEM and moved into place, so the email never attaches a
+# half-written file. A file not made this run is removed, with a WARNING: the
+# email then says it is missing instead of sending an older one. Without the
+# photo only the page is skipped (the KMZ needs none). The waterlines are the
+# ground file's ($GROUND), the cameras the live EO files ($CAL_EO_C1/_C2).
+# When the 7-day DEM is not rebuilt at all (no points in the window, its build
+# failed, georectification failed, no calibration, DEM_ENABLE=0) dem_aerial is
+# not run: dem_aerial_drop removes the old page and KMZ instead, so they are
+# never sent with an older DEM as today's.
+dem_aerial() {
+    local stem="$1" dir png kmz tmp rc
+    dir="$(dirname "$stem")"
+    png="$(basename "$stem")_dem_aerial.png"
+    kmz="$(basename "$stem")_dem.kmz"
+    if ! tmp=$(mktemp -d "$dir/.aerial.XXXXXX"); then
+        rm -f "$dir/$png" "$dir/$kmz"
+        log "WARNING: aerial page and Google Earth file NOT written (no scratch folder beside $(basename "$stem"))"
+        return 0
+    fi
+    python3 "$BASE/dem_aerial.py" "$stem" --contours "$GROUND" --basemap "$BASE/basemap" \
+        --eo "$CAL/$CAL_EO_C1" ${CAL_EO_C2:+--eo "$CAL/$CAL_EO_C2"} --out-dir "$tmp" >> "$LOG" 2>&1
+    rc=$?
+    if [ $rc -eq 0 ] && [ -s "$tmp/$png" ] && mv -f "$tmp/$png" "$dir/$png"; then
+        log "aerial page written: $png"
+    else
+        rm -f "$dir/$png"
+        if [ $rc -eq 5 ]; then
+            log "WARNING: aerial page NOT drawn: no usable aerial photo in $BASE/basemap (see the NOTE above; to fetch one: cd $BASE && python3 fetch_aerial.py, with --refresh if one is there); the DEM page, map and GeoTIFF are fine"
+        else
+            log "WARNING: aerial page NOT drawn (dem_aerial.py, see above); the DEM page, map and GeoTIFF are fine"
+        fi
+    fi
+    # dem_aerial.py writes the KMZ whole or not at all (.part, then renamed), also when the page failed
+    if [ -s "$tmp/$kmz" ] && mv -f "$tmp/$kmz" "$dir/$kmz"; then
+        log "Google Earth file written: $kmz"
+    else
+        rm -f "$dir/$kmz"
+        log "WARNING: Google Earth file NOT written (dem_aerial.py, see above)"
+    fi
+    rm -rf "$tmp"
+    return 0
+}
+
+# The 7-day DEM was not rebuilt this run: its aerial page and KMZ are removed
+# (a WARNING when there was one), not left to be sent as today's.
+dem_aerial_drop() {
+    local stem f gone=""
+    [ -n "$DEM_WINDOW_DAYS" ] || return 0
+    stem="${DEM_STEM}_${DEM_WINDOW_DAYS}day"
+    for f in "${stem}_dem_aerial.png" "${stem}_dem.kmz"; do
+        if [ -e "$f" ]; then
+            rm -f "$f"
+            gone="$gone $(basename "$f")"
+        fi
+    done
+    [ -n "$gone" ] && log "WARNING: the ${DEM_WINDOW_DAYS}-day DEM was not rebuilt ($1): removed the older$gone"
+    return 0
+}
+
 # The model-only DEM series (step 6c; only while SETUP_SOURCE is on): the
 # measured setups must stand on DEMs built with the MODEL's setup
 # (measured_setup.py, rule 2), so the contour, consistency, georectification
@@ -1117,9 +1182,11 @@ else
         #    absence of a DEM would otherwise look like success.
         if [ "$DEM_ENABLE" != "1" ]; then
             log "DEM stage disabled (DEM_ENABLE=$DEM_ENABLE)"
+            dem_aerial_drop "DEM stage disabled"
         elif [ ! -f "$CAL/$CAL_IO_C1" ] \
           || { [ -n "$CAL_IO_C2" ] && [ ! -f "$CAL/$CAL_IO_C2" ]; }; then
             log "ERROR: calibration not found in $CAL -- skipping georectification and DEM."
+            dem_aerial_drop "no calibration"
         else
             python3 "$BASE/georectify.py" "$MAP_CONTOURS" "$GROUND" \
                 --io-c1 "$CAL/$CAL_IO_C1" \
@@ -1128,6 +1195,7 @@ else
                 ${CAL_EO_C2:+--eo-c2 "$CAL/$CAL_EO_C2"} >> "$LOG" 2>&1
             if [ $? -ne 0 ]; then
                 log "ERROR: georectification failed -- DEM not rebuilt."
+                dem_aerial_drop "georectification failed"
             else
                 georef_n=$(( $(wc -l < "$GROUND") - 1 ))
                 log "georectified: $georef_n point(s) -> $(basename "$GROUND")"
@@ -1178,6 +1246,8 @@ else
                         fi
                         # ... and the same DEM as a GeoTIFF, for the GPS daily email
                         dem_geotiff "${DEM_STEM}_${DEM_WINDOW_DAYS}day_dem.asc"
+                        # ... over the aerial photo (the email's), and for Google Earth (.kmz)
+                        dem_aerial "${DEM_STEM}_${DEM_WINDOW_DAYS}day"
                         if [ $win_rc -eq 0 ]; then
                             log "window DEM written: $(basename "$DEM_STEM")_${DEM_WINDOW_DAYS}day_dem.asc (+ dated copy in $DEM_SERIES)"
                         else
@@ -1208,8 +1278,10 @@ else
                             || log "WARNING: beach-change map failed (see above)"
                     elif [ $win_rc -eq 4 ]; then
                         log "WARNING: window DEM not built: no waterline points left in the last ${DEM_WINDOW_DAYS} days (none, or the day test rejected every camera-day; its page says so; see above)"
+                        dem_aerial_drop "no waterline points"
                     else
                         log "WARNING: window DEM build failed (see above)"
+                        dem_aerial_drop "its build failed"
                     fi
                 fi
 

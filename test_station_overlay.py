@@ -62,9 +62,14 @@ stand-in python3 that records each call (and runs waterline_station_check.py for
 stand-in owg.sh. REV (default BASELINE below: the commit before the overlay)
 gives the cron "as before"; update it when the cron changes on purpose. Without
 git or REV, part (a)'s comparison and part (d) are skipped with a SKIP line.
-The cron changed on purpose after REV in one way only: step 7c, the weekly
-frames call (WEEKLY_CALL below). Part (a) expects exactly that one call more,
-just before station_status.py, and otherwise the same commands, log and files.
+The cron changed on purpose after REV in two ways: step 7c, the weekly
+frames call (WEEKLY_CALL below), and step 6b's aerial page and Google Earth
+file of the 7-day DEM (dem_aerial, AERIAL_CALL below, its scratch folder's
+random name read as .aerial.TMP). Part (a) expects exactly those two calls more,
+the weekly one just before station_status.py, the aerial one right after the
+7-day DEM's map, and the aerial step's two log lines (AERIAL_LOG: the stand-in
+python3 writes no files) after the GeoTIFF's; otherwise the same commands, log
+and files.
 
 STATION FILES. None are read. The calibration names are created as empty
 files in the temporary folder; no folder of the station is listed.
@@ -133,15 +138,39 @@ OWG_STUB = '#!/bin/bash\necho "OWG $*" >> "$CALLS"\nexit 0\n'
 WEEKLY_CALL = "PY /B/weekly_frames.py daily --base /B --have-lock"
 
 
+# the call the cron makes after REV on purpose in step 6b (dem_aerial), right after the 7-day DEM's map, and its
+# two log lines after the GeoTIFF's (the stand-in python3 writes no file, so both are WARNINGs)
+AERIAL_CALL = ("PY /B/dem_aerial.py /B/dem_intertidal_7day --contours /B/contour_points_ground.csv "
+               "--basemap /B/basemap --eo /B/calibration/CACO05_c1_20251113_EO-CV.yaml "
+               "--eo /B/calibration/CACO05_c2_20251113_EO-CV.yaml --out-dir /B/.aerial.TMP")
+AERIAL_AFTER_CALL = "PY /B/dem_map.py /B/dem_intertidal_7day"
+AERIAL_LOG = ["WARNING: aerial page NOT drawn (dem_aerial.py, see above); the DEM page, map and GeoTIFF are fine",
+              "WARNING: Google Earth file NOT written (dem_aerial.py, see above)"]
+AERIAL_AFTER_LOG = "WARNING: no dem_intertidal_7day_dem.asc: window DEM GeoTIFF NOT written"
+
+
 def with_weekly(calls):
-    """REV's calls with the weekly frames call put in just before station_status.py (exactly one more call)."""
+    """REV's calls with the weekly frames call put in just before station_status.py and the aerial call right
+    after the 7-day DEM's map (exactly two more calls)."""
     out, put = [], False
     for c in calls:
         if c.startswith("PY /B/station_status.py ") and not put:
             out.append(WEEKLY_CALL)
             put = True
         out.append(c)
+        if c == AERIAL_AFTER_CALL:
+            out.append(AERIAL_CALL)
     return out
+
+
+def with_aerial_log(log):
+    """REV's log with the aerial step's two lines put in after the 7-day DEM GeoTIFF's line."""
+    out = []
+    for line in log.splitlines():
+        out.append(line)
+        if line == AERIAL_AFTER_LOG:
+            out += AERIAL_LOG
+    return "\n".join(out) + ("\n" if log.endswith("\n") else "")
 
 
 def localise(text, b):
@@ -195,7 +224,8 @@ class Run:
         self.b, self.rc, self.out = b, rc, out
         norm = lambda t: t.replace(str(b), "/B")        # noqa: E731
         rd = lambda p: p.read_text() if p.exists() else ""   # noqa: E731
-        self.calls = [norm(x) for x in rd(b / "calls.txt").splitlines()]
+        tmp = lambda t: re.sub(r"/\.aerial\.[A-Za-z0-9]{6}\b", "/.aerial.TMP", t)   # noqa: E731 (mktemp's name)
+        self.calls = [tmp(norm(x)) for x in rd(b / "calls.txt").splitlines()]
         self.envs = [norm(x) for x in rd(b / "envs.txt").splitlines()]
         self.log_raw = norm(rd(b / "logs/timex_cron.log"))
         self.log = re.sub(r"^\[\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\] ", "", self.log_raw, flags=re.M)
@@ -307,15 +337,22 @@ def test_no_station_file(d, old):
     check("the golden run (the cron before the overlay) ran its chain",
           gold.rc == 0 and len(gold.calls) > 15 and "OWG --no-fetch --no-report" in gold.calls, gold.calls)
     check("the golden run has no weekly frames call; the new one exactly one, just before station_status.py",
-          not [c for c in gold.calls if "weekly_frames.py" in c] and len(want) == len(gold.calls) + 1
+          not [c for c in gold.calls if "weekly_frames.py" in c] and len(want) == len(gold.calls) + 2
           and [c for c in new.calls if "weekly_frames.py" in c] == [WEEKLY_CALL]
           and new.calls.index(WEEKLY_CALL) + 1 == next(i for i, c in enumerate(new.calls)
                                                        if c.startswith("PY /B/station_status.py ")),
           [c for c in new.calls if "weekly_frames.py" in c or "station_status.py" in c])
+    check("the golden run has no aerial call; the new one exactly one (the 7-day DEM's, CACO-05's EO files), right "
+          "after the 7-day DEM's map",
+          not [c for c in gold.calls if "dem_aerial.py" in c] and AERIAL_AFTER_CALL in gold.calls
+          and [c for c in new.calls if "dem_aerial.py" in c] == [AERIAL_CALL]
+          and new.calls.index(AERIAL_CALL) == new.calls.index(AERIAL_AFTER_CALL) + 1,
+          [c for c in new.calls if "dem_aerial.py" in c or "dem_map.py" in c])
     check("the same commands in the same order (station_status.py: + --buoy-csv/--gauge-csv; the 7- and 30-day "
-          "maps: + --no-bands; + the weekly frames call before station_status.py)", new.calls == want, "\n".join(x for x in set(new.calls) ^ set(want)))
-    check("the same log, line for line (timestamps aside)", new.log == gold.log,
-          "\n".join(set(new.log.splitlines()) ^ set(gold.log.splitlines())))
+          "maps: + --no-bands; + the weekly frames call before station_status.py; + the aerial call after the 7-day map)", new.calls == want, "\n".join(x for x in set(new.calls) ^ set(want)))
+    check("the same log, line for line (timestamps aside; + the aerial step's two lines after the GeoTIFF's)",
+          AERIAL_AFTER_LOG in gold.log.splitlines() and new.log == with_aerial_log(gold.log),
+          "\n".join(set(new.log.splitlines()) ^ set(with_aerial_log(gold.log).splitlines())))
     check("the same files, with the same contents", new.files() == gold.files(),
           sorted(set(new.files().items()) ^ set(gold.files().items()))[:6])
     check("the same exit status", new.rc == gold.rc)
@@ -323,7 +360,7 @@ def test_no_station_file(d, old):
            "CAL_IO_C1": "x.yaml", "CAL_EO_C1": "y.yaml", "CAL_IO_C2": "", "CAL_EO_C2": ""}
     leak = run_cron(make_base(d, "a_env", CRON.read_text()), env)
     check("the same names in the job's environment change nothing (the cron unsets them)",
-          leak.calls == want and leak.log == gold.log, "\n".join(set(leak.calls) ^ set(want)))
+          leak.calls == want and leak.log == with_aerial_log(gold.log), "\n".join(set(leak.calls) ^ set(want)))
 
 
 # ---------------------------------------------------------------------
@@ -360,6 +397,12 @@ def test_station_file(d):
         check(f"{tag}: georectify with the station's CAL and calibration names only",
               len(geo) == 1 and geo[0] == "PY /B/georectify.py /B/contour_points_timex_qc.csv "
                                           "/B/contour_points_ground.csv " + want_geo, geo)
+        aer = r.py("dem_aerial.py")
+        want_aer = ("PY /B/dem_aerial.py /B/dem_intertidal_7day --contours /B/contour_points_ground.csv "
+                    "--basemap /B/basemap --eo /B/station_calibration/CACO07_c1_20261201_EO.yaml"
+                    + (" --eo /B/station_calibration/CACO07_c2_20261201_EO.yaml" if two else "")
+                    + " --out-dir /B/.aerial.TMP")
+        check(f"{tag}: the aerial page and KMZ with the station's EO files only", aer == [want_aer], aer)
         maps = [c.split()[4] for c in r.py("daily_elevation_map.py")]
         check(f"{tag}: maps of CAMS only", maps == (["c1", "c1", "c2", "c2"] if two else ["c1", "c1"]), maps)
         check(f"{tag}: the station's buoy, gauge and GNSS-R file; its DEM_MAX_HS; no setup (SETUP_COEF=\"\")",
