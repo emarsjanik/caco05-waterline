@@ -212,6 +212,25 @@ def turn_sigma(world, cam, inl, R, R_ref):
     return float(np.sqrt(max(float(w @ N @ w), 0.0) / s2))
 
 
+def rotation_se_deg(world, cam, inl, R):
+    """The fitted rotation's 1-sigma error (deg) about its worst-determined axis, from the inliers' residual
+    scatter: sqrt of the largest eigenvalue of s^2 N^-1, with turn_sigma()'s s (the residual scatter per ray
+    component) and N (the least-squares normal matrix of a small rotation), i.e. the covariance of the fitted
+    rotation vector. For a narrow view the worst axis is the optical one (roll), which the inliers' spread across
+    the frame constrains. A formal (random) error: it does not include what a change of light between the two
+    frames does to where the features sit. None with fewer than 8 inliers."""
+    n = int(inl.sum())
+    if n < 8:
+        return None
+    p = world[inl] @ R.T
+    e = cam[inl] - p
+    s2 = float(np.sum(e * e)) / (2 * n - 3)
+    lam = float(np.linalg.eigvalsh(n * np.eye(3) - p.T @ p).min())
+    if not (s2 > 0 and lam > 0):
+        return None
+    return float(np.degrees(np.sqrt(s2 / lam)))
+
+
 def inlier_spread(px):
     """How widely matched points spread over the frame: the standard deviations (px) of their pixel positions along
     the minor and major axes of their scatter (sqrt of the eigenvalues of its covariance), [minor, major]. A rotation
@@ -223,14 +242,16 @@ def inlier_spread(px):
     return [float(np.sqrt(max(ev.min(), 0.0))), float(np.sqrt(max(ev.max(), 0.0)))]
 
 
-def measure(img, refs, io, min_inliers=40, second=False):
+def measure(img, refs, io, min_inliers=40, second=False, feat=None):
     """-> dict with the best reference's result. second=True adds the runner-up consensus of the
     best reference's matches (runner_up()): 'runner_up_inliers', 'runner_up_deg' (its angle from
     the best rotation) and 'runner_up_d' (its azimuth/tilt/roll change from the reference, deg,
     as d_*). The best result itself is unchanged (the same RANSAC, the same seed). 'turn_sigma': the
     best rotation's distance from no turn in units of its standard error (turn_sigma()); 'inlier_spread_px':
-    how widely its inliers spread over the new frame (inlier_spread())."""
-    f = features(img)
+    how widely its inliers spread over the new frame (inlier_spread()); 'rot_se_deg': its 1-sigma error about
+    the worst-determined axis (rotation_se_deg()). feat: img's features() when already computed (a frame
+    matched against its references one at a time computes them once)."""
+    f = feat if feat is not None else features(img)
     best, geom = None, None
     for ref in refs:
         p_ref, p_new = match(ref.feat, f)
@@ -249,7 +270,8 @@ def measure(img, refs, io, min_inliers=40, second=False):
                     "d_azimuth": d[0], "d_tilt": d[1], "d_roll": d[2],
                     "eo": np.r_[ref.eo[:3], az, tilt, roll], "eo_ref": ref.eo_name,
                     "turn_sigma": turn_sigma(world, cam, inl, R, ref.R),
-                    "inlier_spread_px": inlier_spread(p_new[inl])}
+                    "inlier_spread_px": inlier_spread(p_new[inl]),
+                    "rot_se_deg": rotation_se_deg(world, cam, inl, R)}
             geom = (world, cam, inl, R, ref)
     if second and best is not None:
         world, cam, inl, R, ref = geom

@@ -355,9 +355,11 @@ GNSSR_MAX_LOST_DAYS=3
 # step 6 as they are. Each run, for each camera and each complete UTC day of
 # the last 7 not yet logged (at most 2 a run, so a backlog fills over a few
 # runs; off the station a camera-day of 2 frames took 14 s with its
-# reference, not yet timed on the NUC), up to 3 archived timex spread over the
-# day are matched against the camera's reference frame (land features, the
-# survey products' matcher), each gated as survey_products.py
+# reference, not yet timed on the NUC), up to 3 archived timex taken at the
+# times of day of the camera's references are matched against the references
+# nearest their time of day (land features, the survey products' matcher; a
+# frame that passes on a day that reads 'ok' becomes the reference of its hour,
+# archive/pointing_daily_reference/<cam>/rolling/), each gated as survey_products.py
 # --correct-pointing gates a day (40+ inliers, turn_sigma 4+, inliers spread
 # 180 px+, a turn of 2.5 deg or less), and the day's turn from the reference
 # is written to archive/pointing_daily_<cam>.json with the EO a correction
