@@ -20,7 +20,7 @@ A failure of the page or the KMZ is logged as a `WARNING`, never an `ERROR` (`st
 `ERROR` line as ALERT, which an optional picture should not cause), and the KMZ is still written when only
 the page failed.
 
-Each evening (the 20:55 run) both are also kept, dated, with the day's other DEM products in
+Each evening (normally the 20:55 run) both are also kept, dated, with the day's other DEM products in
 `archive/dem_daily/<date>/` and on S3 (`.../waterline/daily/<YYYY>/<date>/`, never overwritten):
 docs/DEM_ARCHIVE.md.
 

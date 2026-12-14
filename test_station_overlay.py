@@ -65,11 +65,11 @@ git or REV, part (a)'s comparison and part (d) are skipped with a SKIP line.
 The cron changed on purpose after REV in three ways: step 7c, the weekly
 frames call (WEEKLY_CALL below), step 6b's aerial page and Google Earth
 file of the 7-day DEM (dem_aerial, AERIAL_CALL below, its scratch folder's
-random name read as .aerial.TMP), and step 6d's archive of the day's DEM
+random name read as .aerial.TMP), and step 7d's archive of the day's DEM
 products (s3_archive, S3_CALL below, its --run-start read as T). Part (a)
-expects exactly those three calls more, the weekly one just before
-station_status.py, the aerial one right after the 7-day DEM's map, the archive
-one just before the pointing log, and the aerial step's two log lines
+expects exactly those three calls more, the weekly one and then the archive
+one just before station_status.py, the aerial one right after the 7-day DEM's
+map, and the aerial step's two log lines
 (AERIAL_LOG: the stand-in python3 writes no files) after the GeoTIFF's;
 otherwise the same commands, log and files. Part (b) checks the archive call
 of a station file: no S3 prefix unless the file sets S3_ARCHIVE_PREFIX.
@@ -150,29 +150,27 @@ AERIAL_AFTER_CALL = "PY /B/dem_map.py /B/dem_intertidal_7day"
 AERIAL_LOG = ["WARNING: aerial page NOT drawn (dem_aerial.py, see above); the DEM page, map and GeoTIFF are fine",
               "WARNING: Google Earth file NOT written (dem_aerial.py, see above)"]
 AERIAL_AFTER_LOG = "WARNING: no dem_intertidal_7day_dem.asc: window DEM GeoTIFF NOT written"
-# the call the cron makes after REV on purpose in step 6d (s3_archive: the day's DEM archive, s3_archive.py), after
-# the DEM and runup steps, just before the pointing log; CACO-05's S3 prefix (no station file); the stand-in python3
-# prints nothing, so the log is unchanged
+# the call the cron makes after REV on purpose in step 7d (s3_archive: the day's DEM archive, s3_archive.py), after
+# every product step (the weekly frames the last), just before station_status.py; CACO-05's S3 prefix (no station
+# file); the stand-in python3 prints nothing, so the log is unchanged
 S3_CALL = ("PY /B/s3_archive.py daily --base /B --dem-rc 0 --run-start T --stem /B/dem_intertidal_7day "
            "--series /B/archive/dems --window-days 7 --cams c1 c2 --map-days 7 "
            "--cal /B/calibration/CACO05_c1_20240801_IO.yaml --cal /B/calibration/CACO05_c1_20251113_EO-CV.yaml "
            "--cal /B/calibration/CACO05_c2_20240801_IO.yaml --cal /B/calibration/CACO05_c2_20251113_EO-CV.yaml "
            "--after 20:30 --s3-prefix s3://cmgp-coastcam/cameras/caco-05/waterline/ --max-days 10 --keep-days  "
            "--aws /usr/local/bin/aws")
-S3_BEFORE = "PY /B/pointing_daily.py "
+S3_BEFORE = "PY /B/station_status.py "
 
 
 def with_weekly(calls):
-    """REV's calls with the weekly frames call put in just before station_status.py, the aerial call right
-    after the 7-day DEM's map and the DEM archive's call just before the pointing log (exactly three more calls)."""
-    out, put, put_s3 = [], False, False
+    """REV's calls with the weekly frames call and then the DEM archive's call put in just before
+    station_status.py and the aerial call right after the 7-day DEM's map (exactly three more calls)."""
+    out, put = [], False
     for c in calls:
         if c.startswith("PY /B/station_status.py ") and not put:
             out.append(WEEKLY_CALL)
-            put = True
-        if c.startswith(S3_BEFORE) and not put_s3:
             out.append(S3_CALL)
-            put_s3 = True
+            put = True
         out.append(c)
         if c == AERIAL_AFTER_CALL:
             out.append(AERIAL_CALL)
@@ -353,11 +351,13 @@ def test_no_station_file(d, old):
                         for c in gold.calls])
     check("the golden run (the cron before the overlay) ran its chain",
           gold.rc == 0 and len(gold.calls) > 15 and "OWG --no-fetch --no-report" in gold.calls, gold.calls)
-    check("the golden run has no weekly frames call; the new one exactly one, just before station_status.py",
+    check("the golden run has no weekly frames call; the new one exactly one, just before station_status.py (only "
+          "the DEM archive's call between them)",
           not [c for c in gold.calls if "weekly_frames.py" in c] and len(want) == len(gold.calls) + 3
           and [c for c in new.calls if "weekly_frames.py" in c] == [WEEKLY_CALL]
-          and new.calls.index(WEEKLY_CALL) + 1 == next(i for i, c in enumerate(new.calls)
-                                                       if c.startswith("PY /B/station_status.py ")),
+          and new.calls.index(WEEKLY_CALL) + 2 == next(i for i, c in enumerate(new.calls)
+                                                       if c.startswith("PY /B/station_status.py "))
+          and new.calls[new.calls.index(WEEKLY_CALL) + 1].startswith("PY /B/s3_archive.py "),
           [c for c in new.calls if "weekly_frames.py" in c or "station_status.py" in c])
     check("the golden run has no aerial call; the new one exactly one (the 7-day DEM's, CACO-05's EO files), right "
           "after the 7-day DEM's map",
@@ -366,13 +366,14 @@ def test_no_station_file(d, old):
           and new.calls.index(AERIAL_CALL) == new.calls.index(AERIAL_AFTER_CALL) + 1,
           [c for c in new.calls if "dem_aerial.py" in c or "dem_map.py" in c])
     check("the golden run has no DEM archive call; the new one exactly one (CACO-05's S3 prefix and calibration, "
-          "the 7-day DEM's exit 0), just before the pointing log",
+          "the 7-day DEM's exit 0), after the weekly frames, just before station_status.py",
           not [c for c in gold.calls if "s3_archive.py" in c] and [c for c in new.calls if "s3_archive.py" in c] == [S3_CALL]
-          and new.calls[new.calls.index(S3_CALL) + 1].startswith(S3_BEFORE),
+          and new.calls[new.calls.index(S3_CALL) + 1].startswith(S3_BEFORE)
+          and new.calls[new.calls.index(S3_CALL) - 1] == WEEKLY_CALL,
           [c for c in new.calls if "s3_archive.py" in c])
     check("the same commands in the same order (station_status.py: + --buoy-csv/--gauge-csv; the 7- and 30-day "
-          "maps: + --no-bands; + the weekly frames call before station_status.py; + the aerial call after the 7-day map; "
-          "+ the DEM archive call before the pointing log)", new.calls == want, "\n".join(x for x in set(new.calls) ^ set(want)))
+          "maps: + --no-bands; + the weekly frames call and the DEM archive call before station_status.py; + the aerial "
+          "call after the 7-day map)", new.calls == want, "\n".join(x for x in set(new.calls) ^ set(want)))
     check("the same log, line for line (timestamps aside; + the aerial step's two lines after the GeoTIFF's)",
           AERIAL_AFTER_LOG in gold.log.splitlines() and new.log == with_aerial_log(gold.log),
           "\n".join(set(new.log.splitlines()) ^ set(with_aerial_log(gold.log).splitlines())))
@@ -652,6 +653,10 @@ def test_check_overlay(d):
         ("an S3 prefix without its final /", full + 'S3_ARCHIVE_PREFIX="s3://cmgp-coastcam/cameras/caco-07"\n',
          "S3_ARCHIVE_PREFIX"),
         ("an S3 prefix with a space", full + 'S3_ARCHIVE_PREFIX="s3://cmgp-coastcam/my folder/"\n', "S3_ARCHIVE_PREFIX"),
+        ("CACO-05's own S3 folder (the same key names: whichever station wrote a date first would keep it)",
+         full + 'S3_ARCHIVE_PREFIX="s3://cmgp-coastcam/cameras/caco-05/waterline/"\n', "is CACO-05's S3 folder"),
+        ("a folder under CACO-05's", full + 'S3_ARCHIVE_PREFIX="s3://cmgp-coastcam/cameras/caco-05/other/"\n',
+         "is CACO-05's S3 folder"),
         ("a DEM archive setting that is the cron's own", full + 'ARCHIVE_AFTER_LOCAL="00:00"\n', "not a name"),
         ("a bad stage", full + 'WATERLINE_STAGE="stage1"\n', "WATERLINE_STAGE"),
         ("cameras c2 alone", full.replace('CAMS="c1 c2"', 'CAMS="c2"'), "CAMS"),

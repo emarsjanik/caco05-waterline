@@ -3,7 +3,7 @@
 The Day's DEM Archive, Locally And On S3 (never overwritten)
 =============================================================
     python3 s3_archive.py daily --base BASE --dem-rc RC --run-start EPOCH --stem STEM ...
-        the cron's step 6d (waterline_timex_cron.sh, s3_archive): every run, acts on the evening one
+        the cron's step 7d (waterline_timex_cron.sh, s3_archive): every run, acts on the evening one
     python3 s3_archive.py backfill --base BASE [--dry-run] [--s3-prefix s3://.../] ...
         by hand, once: day folders from the dated window DEMs already in archive/dems
         (waterline_timex_cron.sh --s3-archive-backfill runs it with the cron's settings and lock)
@@ -13,8 +13,8 @@ map, the 7-day elevation maps) are rebuilt in place three times a day, so yester
 wants them kept, one set a day, on the AWS server, "archived so we can view change over time", and never
 overwritten there.
 
-WHAT A DAY HOLDS (the NUC's local date of the run; every name starts with that date, so a downloaded
-file says which day it is):
+WHAT A DAY HOLDS (the NUC's local date of the run's start; every name starts with that date, so a
+downloaded file says which day it is):
   <date>_<stem>_dem.tif        the 7-day DEM (the cron's own GeoTIFF: float32, NAD83(2011) / UTM 19N on
                                CACO-05, NAVD88 heights, nodata -9999); the data for change over time
   <date>_<stem>_spread.tif     the repeat-crossing spread and the crossings per cell, the same GeoTIFF
@@ -31,11 +31,13 @@ file says which day it is):
 Only files written by THIS run go in (modified at or after the run's start): a picture whose step failed
 this run is left out, and the manifest says so (not_archived), never an older one in its place.
 
-WHEN. Only the run that starts at or after ARCHIVE_AFTER_LOCAL (20:30 on the NUC's clock: the 20:55 run,
-the day's last; captures end 20:59; the day is its start's), and only when it rebuilt the 7-day DEM
-(dem_from_contours.py exit 0 or 3: the cron's own signal for dem_aerial against dem_aerial_drop).
-Earlier runs print one line and do nothing. An evening run whose DEM was not rebuilt archives nothing for
-its day (one line says so); the older days still waiting for S3 are still uploaded.
+WHEN. The first run to reach this step at or after ARCHIVE_AFTER_LOCAL (20:30 on the NUC's clock) on the
+day it started: normally the 20:55 run, the day's last (captures end 20:59); also a 19:25 run that is still
+going then (its weekly frames, step 7c, can hold the cron's lock past 20:55, and the 20:55 run is then
+SKIPPED). The day is the run's start's. Only when that run rebuilt the 7-day DEM (dem_from_contours.py exit
+0 or 3: the cron's own signal for dem_aerial against dem_aerial_drop). Earlier runs print one line and do
+nothing. An evening run whose DEM was not rebuilt archives nothing for its day (one line says so); the
+older days still waiting for S3 are still uploaded.
 
 LOCAL ARCHIVE (the source of truth for the uploads): BASE/archive/dem_daily/<YYYY-MM-DD>/. Named for
 what it holds, not for where it goes: a station without S3 keeps it too, beside archive/dems (the dated
@@ -43,31 +45,41 @@ window grids it is made from). archive/ is not in git. A day is made in a hidden
 (.tmp-<date>-<pid>) and renamed into place whole; its files are made read-only. A day folder that
 exists is never replaced or added to: a second evening run (or the backfill) leaves it as it is.
 
-S3 (S3_ARCHIVE_PREFIX; CACO-05: s3://cmgp-coastcam/cameras/caco-05/waterline/):
+S3 (S3_ARCHIVE_PREFIX; CACO-05: s3://cmgp-coastcam/cameras/caco-05/waterline/; never CACO-05's folder at
+a station with a waterline_station.conf):
     <prefix>daily/<YYYY>/<YYYY-MM-DD>/<YYYY-MM-DD>_<file>
 NEVER OVERWRITTEN. Per day: one `aws s3 ls` of the day's prefix, then `aws s3 cp` of each file whose key
-is absent, one file at a time, the manifest last. A key already there is never uploaded again: the same
-size, it is taken as uploaded; another size, a WARNING (never overwritten, never removed). No `sync`,
-`--delete`, `rm` or `mv`, ever (aws_call refuses anything but `s3 ls` and `s3 cp` local -> s3). Only
-ListBucket and PutObject are needed (no GetObject / HeadObject). Once every file is listed there, the
-listing is written to BASE/archive/dem_daily/<date>.uploaded (beside the folder, which stays as it was)
-and later runs skip the day. Catch-up: every day folder without its marker, oldest first, at most
-S3_ARCHIVE_MAX_DAYS (10) a run. A network or credential failure, or an aws call that hangs past its
-timeout (killed), is a WARNING (never ERROR: station_status.py reads ERROR as ALERT); the uploads stop
-for the run and the next evening run takes them up again. No S3 prefix (another station whose
+is absent, one file at a time, the manifest last (only when every other file went up). A key already there
+is never uploaded again: the same size, it is taken as uploaded; another size, a WARNING (never
+overwritten, never removed). A listing line that cannot be read stops that day (a key that cannot be seen
+is never written). No `sync`, `--delete`, `rm` or `mv`, ever (aws_call refuses anything but `s3 ls` and
+`s3 cp` local -> s3). Only ListBucket and PutObject are needed (no GetObject / HeadObject). Each file sent
+is noted in BASE/archive/dem_daily/<date>.sent; once a second listing shows every file with its size, that
+listing is written to BASE/archive/dem_daily/<date>.uploaded (beside the folder, which stays as it was:
+the day's S3 folder, which files this station sent, which it found there, any of another size) and later
+runs skip the day, for that prefix (a marker of another prefix: the day is uploaded again to the new one).
+Catch-up: every day folder without its marker, oldest first, at most S3_ARCHIVE_MAX_DAYS (10) a run. A
+failure is a WARNING (never ERROR: station_status.py reads ERROR as ALERT): a listing that fails or hangs
+(killed after its timeout: network, credentials) stops the uploads for the run; a file that fails stops
+its day after two such files, and the next day is tried, the uploads stopping after two days in a row
+fail; the next evening run takes them up again. No S3 prefix (another station whose
 waterline_station.conf sets none): the local archive only, one NOTE a run.
 
 LOCAL PRUNING (S3_ARCHIVE_KEEP_DAYS, "" = keep every day): day folders older than N days are removed only
-when their .uploaded marker is there (the marker stays, so neither the cron nor the backfill makes the
-day again).
+when their .uploaded marker is for the current prefix and says every file there is the one this station
+sent (none there before it, none of another size); the marker stays, so neither the cron nor the backfill
+makes the day again. Any other day is kept, with a NOTE.
 
 BACKFILL. From the dated window DEMs in archive/dems (dem_<window end>_<N>d_{dem,spread,count}.asc and
-_info.json): their grids as GeoTIFF, their info.json and a manifest saying "backfilled from archive/dems:
-the grids only, no page, map or photo pictures for this day". A copy's day is the local date its grid
-was last written (the day the station made it, as a live day is named); the latest window of a day wins;
-a window already in a day folder, a day that has a folder (or a marker), and today (the evening run's)
-are skipped; nothing is replaced. Then the uploads, with the same never-overwrite rule, with no cap.
---dry-run prints the days and the size, and writes nothing.
+_info.json, and the change map ending on that window, change_<A>_<N>d_to_<end>_<N>d.png, when kept):
+their grids as GeoTIFF, their info.json, the change map and a manifest saying "backfilled from
+archive/dems: no page, map or photo pictures for this day". Every window not already in a day folder gets
+its own day: its end + 2 days (the station's usual GNSS-R lag, as a live day holds the window ending about
+2 days before it), else the first free one of end + 3, + 1, + 4; never the file's date (archive/dems copies
+are rewritten in place, e.g. by redetect_c2.py --downstream, so a file's date can be weeks after its
+window). A window whose usual day is today or later is the evening runs' (skipped); a window with no free
+day is skipped and said; nothing is replaced. Then the uploads, with the same never-overwrite rule, with
+no cap. --dry-run prints each day to be made, the days waiting for S3 and the size, and writes nothing.
 
 THE BLIND DATE. 2024-10-23 is never archived, built or uploaded here: a day of that date is refused, a
 window DEM whose window holds it is never looked at (the backfill walks the dates and never even forms
@@ -102,8 +114,15 @@ LS_TIMEOUT_S = 120
 CP_TIMEOUT_S = 300
 UPLOAD_BUDGET_S = 1800             # a run starts no new upload after this long (the cron holds its lock)
 BACKFILL_FROM = "2024-08-01"       # the station's first calibration (CACO05 IO 20240801): no DEM before
+BACKFILL_LAG_DAYS = 2              # a backfilled window's day: its end + 2 (GNSS-R runs ~2 days behind)
+BACKFILL_DAY_TRIES = (2, 3, 1, 4)  # ... else the first free one of these, never before its end
 CHANGE_LOOKBACK_DAYS = 60          # how far before the window's end a change map's reference may end
 STATION_DEFAULT = "CACO-05"
+CACO05_FOLDER = "s3://cmgp-coastcam/cameras/caco-05/"   # CACO-05's: never another station's prefix
+SENT_SUFFIX = ".sent"
+MAX_FILE_FAILURES = 2              # a day stops after this many files failed to go up
+MAX_FAILED_DAYS = 2                # the run's uploads stop after this many days in a row failed
+PRUNE_OK = "the local day folder may be removed (S3_ARCHIVE_KEEP_DAYS): yes"
 
 
 def say(text):
@@ -217,8 +236,65 @@ def archive_dir(base):
     return Path(base) / ARCHIVE_SUBDIR
 
 
+def caco05_refused(base, prefix):
+    """CACO-05's S3 folder is CACO-05's alone (the same key names at another station would take its days):
+    with a waterline_station.conf in BASE (another station; CACO-05 has none) it is refused. -> why, or None."""
+    if prefix and prefix.startswith(CACO05_FOLDER) and (Path(base) / "waterline_station.conf").exists():
+        return (f"S3_ARCHIVE_PREFIX={prefix} is CACO-05's folder ({CACO05_FOLDER}) and this is another station "
+                f"(it has a waterline_station.conf): nothing is uploaded there")
+    return None
+
+
 def marker_path(adir, day):
     return Path(adir) / f"{day}{MARKER_SUFFIX}"
+
+
+def sent_path(adir, day):
+    return Path(adir) / f"{day}{SENT_SUFFIX}"
+
+
+def read_marker(adir, day):
+    """The day's .uploaded marker: None (none), else {"s3dir": the day's S3 folder it was made for (None if
+    unreadable), "prune_ok": every file there is the one this station sent, "head": its comment lines}."""
+    p = marker_path(adir, day)
+    if not p.exists():
+        return None
+    try:
+        text = p.read_text()
+    except OSError:
+        return {"s3dir": None, "prune_ok": False, "head": []}
+    head = []
+    for line in text.splitlines():
+        if not line.startswith("#"):
+            break
+        head.append(line)
+    s3dir = next((h[1:].strip() for h in head if h[1:].strip().startswith("s3://")), None)
+    return {"s3dir": s3dir, "prune_ok": f"# {PRUNE_OK}" in head, "head": head}
+
+
+def marked_for(adir, day, prefix):
+    """The day is on S3 under this prefix (its marker was made for this prefix's day folder)."""
+    m = read_marker(adir, day)
+    return bool(prefix) and m is not None and m["s3dir"] == day_s3_dir(prefix, day)
+
+
+def read_sent(adir, day, s3dir):
+    """{name: bytes} of the files this station sent to s3dir (the .sent notes; a cut-off run's too)."""
+    out = {}
+    try:
+        lines = sent_path(adir, day).read_text().splitlines()
+    except OSError:
+        return out
+    for line in lines:
+        w = line.split()
+        if len(w) >= 2 and w[0].startswith(s3dir) and "/" not in w[0][len(s3dir):] and w[1].isdigit():
+            out[w[0][len(s3dir):]] = int(w[1])
+    return out
+
+
+def note_sent(adir, day, key, size):
+    with open(str(sent_path(adir, day)), "a") as f:
+        f.write(f"{key} {size} {iso_utc(time.time())}\n")
 
 
 def day_folders(adir):
@@ -411,7 +487,12 @@ def calibration_records(paths):
 # ---------------------------------------------------------------------
 
 class AwsFailed(Exception):
-    pass
+    """An aws call failed. stop_run: the run's uploads stop (a listing: network, credentials, a hang); else only
+    this day's (one of its files), and the next day may be tried."""
+
+    def __init__(self, text, stop_run=True):
+        super().__init__(text)
+        self.stop_run = stop_run
 
 
 def resolve_aws(aws):
@@ -452,11 +533,14 @@ def aws_call(aws, args, timeout):
 
 
 LS_LINE = re.compile(r"^\d{4}-\d\d-\d\d\s+\d\d:\d\d:\d\d\s+(\d+)\s+(.+?)\s*$")
+PRE_LINE = re.compile(r"^\s*PRE\s+\S.*/\s*$")
 
 
 def s3_listing(aws, s3dir, timeout):
     """{name: size} of the objects directly under s3dir, and the listing's text. An empty prefix is
-    `aws s3 ls`'s exit 1 with nothing on stderr; anything else but exit 0 is a failure (AwsFailed)."""
+    `aws s3 ls`'s exit 1 with nothing on stderr; anything else but exit 0 is a failure (AwsFailed). Fails
+    closed: a line that is neither an object nor a folder (PRE) stops the day (a key that cannot be seen in
+    the listing would otherwise look absent, and be written)."""
     rc, out, err = aws_call(aws, ["s3", "ls", s3dir], timeout)
     if rc == 1 and not err.strip() and not out.strip():
         return {}, ""
@@ -464,65 +548,110 @@ def s3_listing(aws, s3dir, timeout):
         raise AwsFailed(f"aws s3 ls {s3dir} exited {rc}: {tidy(err)}")
     have = {}
     for line in out.splitlines():
+        if not line.strip() or PRE_LINE.match(line):
+            continue
         m = LS_LINE.match(line)
-        if m:
-            have[m.group(2)] = int(m.group(1))
+        if not m:
+            raise AwsFailed(f"aws s3 ls {s3dir}: a line not understood ({tidy(line)[:120]}): nothing uploaded to "
+                            f"that day (a key the listing does not show plainly is never written)")
+        have[m.group(2)] = int(m.group(1))
     return have, out
 
 
 def upload_day(adir, day, prefix, aws, timeouts, deadline):
-    """Every file of adir/day to <prefix>daily/<YYYY>/<day>/ that is not there yet; the .uploaded marker when
-    all are there. -> "done", "stopped" (time budget) or raises AwsFailed."""
+    """Every file of adir/day to <prefix>daily/<YYYY>/<day>/ that is not there yet (the manifest last, and only
+    when every other file went up); the .uploaded marker when a second listing shows all of them. -> "done" or
+    "stopped" (time budget); raises AwsFailed (stop_run: a listing failed or could not be read; else one or
+    more files of this day did not go up, and the next day may be tried)."""
     folder = Path(adir) / day
     s3dir = day_s3_dir(prefix, day)
     names = sorted(n for n in os.listdir(str(folder)) if (folder / n).is_file())
     mname = f"{day}_manifest.json"
     names = [n for n in names if n != mname] + ([mname] if mname in names else [])
+    size = {n: (folder / n).stat().st_size for n in names}
     have, _ = s3_listing(aws, s3dir, timeouts[0])
-    sent, sent_bytes, same, clash = 0, 0, 0, []
+    sent, same, clash, failed = [], [], [], []
     for n in names:
-        size = (folder / n).stat().st_size
         if n in have:
-            if have[n] == size:
-                same += 1
+            if have[n] == size[n]:
+                same.append(n)
             else:
                 clash.append(n)
-                warn(f"{s3dir}{n} is already on S3 with another size ({have[n]} bytes there, {size} here): "
-                     f"NOT overwritten (never is); the local copy stays in {folder}; compare them by hand")
+                warn(f"{s3dir}{n} is already on S3 with another size ({have[n]} bytes there, {size[n]} here): "
+                     f"NOT overwritten (never is); the local copy stays in {folder} (never pruned); compare them "
+                     f"by hand")
             continue
+        if n == mname and failed:
+            break                                     # the manifest only once every other file is there
         if time.time() > deadline:
             say(f"DEM archive: {day}: the run's upload time ({UPLOAD_BUDGET_S // 60} min) is used up; "
                 f"the next evening run goes on from here")
             return "stopped"
-        rc, out, err = aws_call(aws, ["s3", "cp", "--only-show-errors", "--no-progress", str(folder / n), s3dir + n],
-                                timeouts[1])
-        if rc != 0:
-            raise AwsFailed(f"aws s3 cp {n} exited {rc}: {tidy(err or out)}")
-        sent += 1
-        sent_bytes += size
+        try:
+            rc, out, err = aws_call(aws, ["s3", "cp", "--only-show-errors", "--no-progress", str(folder / n),
+                                          s3dir + n], timeouts[1])
+            why = None if rc == 0 else f"aws s3 cp {n} exited {rc}: {tidy(err or out)}"
+        except AwsFailed as exc:                      # hung (killed after its timeout) or not started
+            why = f"{n}: {exc}"
+        if why:
+            failed.append(why)
+            if len(failed) >= MAX_FILE_FAILURES:
+                break
+            continue
+        note_sent(adir, day, s3dir + n, size[n])
+        sent.append(n)
+    if failed:
+        raise AwsFailed(f"{len(failed)} file(s) did not go up ({'; '.join(failed)})", stop_run=False)
     have2, listing = s3_listing(aws, s3dir, timeouts[0])
-    missing = [n for n in names if n not in have2 or (have2[n] != (folder / n).stat().st_size and n not in clash)]
+    missing = [n for n in names if n not in have2 or (have2[n] != size[n] and n not in clash)]
     if missing:
-        raise AwsFailed(f"{day}: {len(missing)} file(s) not listed on S3 after the upload (e.g. {missing[0]})")
+        raise AwsFailed(f"{len(missing)} file(s) not listed on S3 with their size after the upload (e.g. "
+                        f"{missing[0]}: {have2.get(missing[0], 'absent')} there, {size[missing[0]]} bytes here)",
+                        stop_run=False)
+    noted = read_sent(adir, day, s3dir)
+    from_here = [n for n in names if n in sent or (n in same and noted.get(n) == size[n])]
+    found = [n for n in same if n not in from_here]
     head = [f"# {day}: every file of {folder} is on S3 (checked {iso_utc(time.time())})",
-            f"# {s3dir}"]
+            f"# {s3dir}",
+            f"# sent from this station: {len(from_here)} of {len(names)} file(s)"]
+    if found:
+        head.append(f"# already there before this station sent it, the same size (its content not checked: no "
+                    f"GetObject): {' '.join(found)}")
     if clash:
         head.append(f"# already there with another size, NOT overwritten: {' '.join(clash)}")
+    if clash or found:
+        head.append("# the local day folder may be removed (S3_ARCHIVE_KEEP_DAYS): no (S3 does not hold "
+                    "this station's copy of every file: the local folder is the only sure copy)")
+    else:
+        head.append(f"# {PRUNE_OK}")
+    old = read_marker(adir, day)
+    if old is not None:
+        head += [f"# before: {h[1:].strip()}" for h in old["head"]]
     mk = marker_path(adir, day)
     tmp = mk.with_name(mk.name + ".tmp")
     tmp.write_text("\n".join(head) + "\n" + listing)
     os.replace(str(tmp), str(mk))
-    say(f"DEM archive: {day} on S3: {sent} file(s) uploaded ({mb(sent_bytes)}), {same} already there"
+    try:
+        sent_path(adir, day).unlink()
+    except OSError:
+        pass
+    say(f"DEM archive: {day} on S3: {len(sent)} file(s) uploaded ({mb(sum(size[n] for n in sent))}), "
+        f"{len(same)} already there"
         + (f", {len(clash)} there with another size (not overwritten)" if clash else "") + f": {s3dir}")
     return "done"
 
 
 def upload_pending(adir, prefix, aws_name, max_days, timeouts, budget_s=UPLOAD_BUDGET_S):
-    """The catch-up: every local day folder without its marker, oldest first, at most max_days (None: all).
-    Failures are WARNINGs; the uploads stop for the run at the first. -> days done."""
-    todo = [d for d in day_folders(adir) if not marker_path(adir, d).exists()]
+    """The catch-up: every local day folder not marked for this prefix, oldest first, at most max_days (None:
+    all). Failures are WARNINGs: a listing that fails stops the run's uploads; a day whose files fail is left
+    for the next evening and the next day is tried, until MAX_FAILED_DAYS days in a row fail. -> days done."""
+    todo = [d for d in day_folders(adir) if not marked_for(adir, d, prefix)]
     if not todo:
         return 0
+    other = [d for d in todo if marker_path(adir, d).exists()]
+    if other:
+        say(f"NOTE: DEM archive: {len(other)} day(s) ({other[0]} first) were marked as uploaded under another S3 "
+            f"prefix: they are uploaded again to {prefix} (nothing is removed anywhere)")
     aws = resolve_aws(aws_name)
     if aws is None:
         warn(f"aws not found ({aws_name}): {len(todo)} day(s) not uploaded ({todo[0]} first); the next evening "
@@ -530,44 +659,63 @@ def upload_pending(adir, prefix, aws_name, max_days, timeouts, budget_s=UPLOAD_B
         return 0
     take = todo if max_days is None else todo[:max_days]
     deadline = time.time() + budget_s
-    done = 0
+    done, in_a_row = 0, 0
     for day in take:
         try:
             r = upload_day(adir, day, prefix, aws, timeouts, deadline)
         except AwsFailed as exc:
-            warn(f"upload of {day} stopped: {exc}. Nothing on S3 was overwritten or removed; the local archive is "
-                 f"complete; the next evening run tries again ({len(todo) - done} day(s) waiting)")
-            return done
+            in_a_row += 1
+            warn(f"upload of {day} stopped: {exc}. Nothing on S3 was overwritten or removed; the local day is "
+                 f"complete; the next evening run tries again")
+            if exc.stop_run or in_a_row >= MAX_FAILED_DAYS:
+                say(f"DEM archive: the uploads stop for this run ("
+                    + ("the listing failed" if exc.stop_run else f"{in_a_row} days in a row failed") + ")")
+                break
+            continue
+        in_a_row = 0
         if r != "done":
-            return done
+            break
         done += 1
-    rest = len(todo) - done
+    rest = [d for d in todo if not marked_for(adir, d, prefix)]
     if rest:
-        say(f"DEM archive: {rest} more day(s) waiting for S3 ({todo[done]} first): the next evening run "
-            f"takes up to {max_days}")
+        say(f"DEM archive: {len(rest)} more day(s) waiting for S3 ({rest[0]} first): the next evening run "
+            f"takes up to {max_days if max_days is not None else 'all'}")
     return done
 
 
-def prune_local(adir, keep_days, today):
-    """Day folders older than keep_days days, ONLY when their .uploaded marker is there (it is kept)."""
+def prune_local(adir, keep_days, today, prefix):
+    """Day folders older than keep_days days, ONLY when their .uploaded marker is for this prefix and says S3
+    holds this station's copy of every file (none found there before it, none of another size); the marker
+    is kept. Any other old day is kept, with a NOTE."""
     if keep_days is None:
         return
     cut = (today - timedelta(days=keep_days)).isoformat()
-    gone = 0
+    gone, kept = 0, []
     for d in day_folders(adir):
-        if d < cut and marker_path(adir, d).exists():
-            p = Path(adir) / d
-            for f in p.iterdir():
-                try:
-                    f.chmod(0o644)
-                except OSError:
-                    pass
-            shutil.rmtree(str(p), ignore_errors=True)
-            if not p.exists():
-                gone += 1
+        if d >= cut:
+            continue
+        m = read_marker(adir, d)
+        if m is None:
+            continue                                  # not on S3 yet: waiting (said by the uploads)
+        if not (marked_for(adir, d, prefix) and m["prune_ok"]):
+            kept.append(d)
+            continue
+        p = Path(adir) / d
+        for f in p.iterdir():
+            try:
+                f.chmod(0o644)
+            except OSError:
+                pass
+        shutil.rmtree(str(p), ignore_errors=True)
+        if not p.exists():
+            gone += 1
     if gone:
-        say(f"DEM archive: removed {gone} local day folder(s) older than {keep_days} days, each complete on S3 "
-            f"(S3_ARCHIVE_KEEP_DAYS; their .uploaded markers kept)")
+        say(f"DEM archive: removed {gone} local day folder(s) older than {keep_days} days, each on S3 as this "
+            f"station sent it (S3_ARCHIVE_KEEP_DAYS; their .uploaded markers kept)")
+    if kept:
+        say(f"NOTE: DEM archive: {len(kept)} day folder(s) older than {keep_days} days kept ({kept[0]} first): "
+            f"S3 does not surely hold this station's copy of every file under "
+            f"{prefix or 'an S3 prefix (none set)'} (see their .uploaded markers)")
 
 
 # ---------------------------------------------------------------------
@@ -670,21 +818,28 @@ def manifest_base(kind, day, station, run_t, info, cells, cal, extra=None):
 
 
 def cmd_daily(args):
-    # the run's start on the NUC's clock decides (a run that ends after midnight is still its day's); --now: tests
-    now = local_now(args.now) if args.now else datetime.fromtimestamp(args.run_start).astimezone()
-    day = now.date().isoformat()
-    hm = now.strftime("%H:%M")
+    # The day is the run's start's (NUC local; a run that ends after midnight is still its day's). The time
+    # that decides is NOW, at this step: a 19:25 run still going at 20:30 (its weekly frames can hold the lock
+    # past 20:55, and the 20:55 run is then SKIPPED) archives the day. --now / --at: the tests' start / now.
+    start = local_now(args.now) if args.now else datetime.fromtimestamp(args.run_start).astimezone()
+    at = local_now(args.at) if args.at else (start if args.now else datetime.now().astimezone())
+    day = start.date().isoformat()
     after = args.after
     if not re.match(r"^([01]\d|2[0-3]):[0-5]\d$", after or ""):
         warn(f"ARCHIVE_AFTER_LOCAL={after!r} is not HH:MM: 20:30 used")
         after = "20:30"
-    if hm < after:
-        say(f"DEM archive: {hm} is before ARCHIVE_AFTER_LOCAL {after}: not the day's archiving run, nothing "
-            f"archived or uploaded")
+    gate = start.replace(hour=int(after[:2]), minute=int(after[3:]), second=0, microsecond=0)
+    if at < gate:
+        say(f"DEM archive: {at.strftime('%H:%M')} is before ARCHIVE_AFTER_LOCAL {after}: not the day's archiving "
+            f"run, nothing archived or uploaded")
         return 0
     prefix, bad = valid_prefix(args.s3_prefix)
     if bad:
         warn(bad + ": nothing uploaded (the local archive is kept)")
+    elif caco05_refused(args.base, prefix):
+        bad = caco05_refused(args.base, prefix)
+        warn(bad + " (the local archive is kept)")
+        prefix = ""
     adir = archive_dir(args.base)
     adir.mkdir(parents=True, exist_ok=True)
     clean_scratch(adir)
@@ -729,7 +884,7 @@ def cmd_daily(args):
             say(f"NOTE: DEM archive: no S3_ARCHIVE_PREFIX (waterline_station.conf): kept locally only, in {adir}")
     else:
         upload_pending(adir, prefix, args.aws, args.max_days, (args.aws_timeout, args.aws_timeout_cp))
-    prune_local(adir, args.keep_days, now.date())
+    prune_local(adir, args.keep_days, start.date(), prefix)
     return 0
 
 
@@ -763,7 +918,23 @@ def archived_windows(adir):
     return out
 
 
+def marker_days(adir):
+    """The days with an .uploaded marker (their folder may have been pruned)."""
+    try:
+        names = os.listdir(str(adir))
+    except OSError:
+        return set()
+    days = (n[:-len(MARKER_SUFFIX)] for n in names if n.endswith(MARKER_SUFFIX))
+    return {d for d in days if DAY_RE.match(d)}
+
+
 def backfill_plan(args, today):
+    """Every window DEM of the series not already in a day folder gets a day of its own: its end + 2 days (the
+    station's usual GNSS-R lag: a live day holds the window ending about 2 days before it), else the first free
+    one of end + 3, + 1, + 4. Never the file's date: archive/dems copies are rewritten in place (redetect_c2.py
+    --downstream; an end date moving back), so a file's date can be weeks after its window. A window whose
+    usual day is today or later is the evening runs'; a day with a folder or a marker is never taken; a window
+    with no free day is skipped, and said. -> (adir, series, {day: (window end, stem, lag days)}, skipped)."""
     adir = archive_dir(args.base)
     series = Path(args.series) if args.series else Path(args.base) / "archive/dems"
     n = args.window_days
@@ -771,34 +942,31 @@ def backfill_plan(args, today):
     end = date.fromisoformat(args.date_to) if args.date_to else today - timedelta(days=1)
     end = min(end, today - timedelta(days=1))
     have_w = archived_windows(adir)
-    by_day, skipped = {}, []
+    taken = set(day_folders(adir)) | marker_days(adir)
+    plan, skipped = {}, []
     for w in series_candidates(series, n, start, end):
         ws = w.isoformat()
-        stem = series / f"dem_{ws}_{n}d"
-        mt = os.stat(f"{stem}_dem.asc").st_mtime
-        made = datetime.fromtimestamp(mt).date()
-        if made < w:
-            made = w
-        md = made.isoformat()
         if ws in have_w:
             skipped.append(f"{ws}: its window is already in day {have_w[ws]}")
             continue
-        if made >= today:
-            skipped.append(f"{ws}: made today ({md}): the evening run's day")
+        usual = w + timedelta(days=BACKFILL_LAG_DAYS)
+        if usual >= today:
+            skipped.append(f"{ws}: its day ({usual.isoformat()}, the window's end + {BACKFILL_LAG_DAYS} days) is "
+                           f"not over: the evening runs archive it")
             continue
-        if blind_name(md):
+        pick = None
+        for k in BACKFILL_DAY_TRIES:
+            c = (w + timedelta(days=k)).isoformat()
+            if c < today.isoformat() and not blind_name(c) and c not in taken and c not in plan:
+                pick = (c, k)
+                break
+        if pick is None:
+            skipped.append(f"{ws}: no free day for it ({(w + timedelta(days=min(BACKFILL_DAY_TRIES))).isoformat()} "
+                           f"to {(w + timedelta(days=max(BACKFILL_DAY_TRIES))).isoformat()} each have a folder or a "
+                           f"marker): not backfilled (it stays in archive/dems)")
             continue
-        if (adir / md).exists() or marker_path(adir, md).exists():
-            skipped.append(f"{ws}: day {md} already has a folder")
-            continue
-        if md in by_day:
-            prev = by_day[md][0]
-            keep, drop = (w, prev) if w > prev else (prev, w)
-            skipped.append(f"{drop.isoformat()}: day {md} takes the later window ({keep.isoformat()})")
-            by_day[md] = (keep, series / f"dem_{keep.isoformat()}_{n}d")
-        else:
-            by_day[md] = (w, stem)
-    return adir, series, by_day, skipped
+        plan[pick[0]] = (w, series / f"dem_{ws}_{n}d", pick[1])
+    return adir, series, plan, skipped
 
 
 def grid_bytes(asc):
@@ -808,9 +976,17 @@ def grid_bytes(asc):
     return int(h.get("ncols", 0)) * int(h.get("nrows", 0)) * 4 + 400
 
 
+def folder_bytes(folder):
+    try:
+        return sum(p.stat().st_size for p in Path(folder).iterdir() if p.is_file())
+    except OSError:
+        return 0
+
+
 def cmd_backfill(args):
     today = local_now(args.now).date()
     prefix, bad = valid_prefix(args.s3_prefix)
+    bad = bad or caco05_refused(args.base, prefix)
     if bad:
         say(f"DEM archive backfill: {bad}")
         return 2
@@ -824,34 +1000,55 @@ def cmd_backfill(args):
         except OSError:
             say(f"DEM archive backfill: the cron (or another backfill) holds {lock}: run again after it ends")
             return 3
-    adir, series, by_day, skipped = backfill_plan(args, today)
-    total = 0
-    for md, (w, stem) in sorted(by_day.items()):
-        total += sum(grid_bytes(Path(f"{stem}_{g}.asc")) for g in ("dem", "spread", "count"))
-        try:
-            total += os.path.getsize(f"{stem}_info.json")
-        except OSError:
-            pass
-        total += 3000
-    nd = len(by_day)
-    calls = nd * 7                                       # per day: 2 listings and up to 5 uploads
+    adir, series, plan, skipped = backfill_plan(args, today)
+    n = args.window_days
+    total, nfiles, lines = 0, 0, []
+    for md, (w, stem, lag) in sorted(plan.items()):
+        size = sum(grid_bytes(Path(f"{stem}_{g}.asc")) for g in ("dem", "spread", "count")) + 3000
+        files = 1 + sum(Path(f"{stem}_{g}.asc").exists() for g in ("dem", "spread", "count"))
+        for p in (Path(f"{stem}_info.json"), change_map(series, n, w.isoformat(), None)):
+            if p is not None and p.exists():
+                size += p.stat().st_size
+                files += 1
+        total += size
+        nfiles += files
+        mt = datetime.fromtimestamp(os.stat(f"{stem}_dem.asc").st_mtime).date()
+        lines.append(f"  {md} <- {stem.name} (window {(w - timedelta(days=n - 1)).isoformat()} to {w.isoformat()}; "
+                     f"its end + {lag} days{'' if lag == BACKFILL_LAG_DAYS else ' (its usual day not free)'}; {files} "
+                     f"files, {mb(size)}"
+                     + (f"; its file rewritten {mt.isoformat()}" if mt > w + timedelta(days=max(BACKFILL_DAY_TRIES))
+                        else "") + ")")
+    nd = len(plan)
     say(f"DEM archive backfill: {series} -> {adir}: {nd} day(s) to make "
-        f"({min(by_day) if by_day else '-'} to {max(by_day) if by_day else '-'}), about {mb(total)} "
-        f"({mb(total / nd) if nd else '0 MB'} a day: 3 GeoTIFFs, the info.json and a manifest); "
-        f"{len(skipped)} window(s) skipped")
+        f"({min(plan) if plan else '-'} to {max(plan) if plan else '-'}), about {mb(total)} "
+        f"({mb(total / nd) if nd else '0 MB'} a day: 3 GeoTIFFs, the info.json, the change map when kept, a "
+        f"manifest); {len(skipped)} window(s) skipped")
+    for s in lines:
+        say(s)
     for s in skipped:
         say(f"  skipped {s}")
+    waiting = [d for d in day_folders(adir)
+               if (not marked_for(adir, d, prefix) if prefix else read_marker(adir, d) is None)]
+    wbytes = sum(folder_bytes(adir / d) for d in waiting)
+    wfiles = sum(len(os.listdir(str(adir / d))) for d in waiting)
+    up_days, up_bytes = nd + len(waiting), total + wbytes
+    calls = 2 * up_days + nfiles + wfiles                # per day: 2 listings and one cp a file
+    est = (f"{up_days} day(s), about {mb(up_bytes)}, {calls} aws calls (at ~2 s a call and 1 MB/s, roughly "
+           f"{int((calls * 2 + up_bytes / 1e6) // 60) + 1} min)")
+    if waiting:
+        say(f"  already made and not yet on S3{' under ' + prefix if prefix else ''}: {len(waiting)} day(s) "
+            f"({waiting[0]} to {waiting[-1]}, {mb(wbytes)})")
     if prefix:
-        say(f"  upload: to {prefix}daily/<YYYY>/<date>/, about {calls} aws calls "
-            f"(at ~2 s a call and 1 MB/s, roughly {int((calls * 2 + total / 1e6) // 60) + 1} min)")
+        say(f"  upload (never overwriting) to {prefix}daily/<YYYY>/<date>/: {est}")
     else:
-        say("  no --s3-prefix: the day folders are made locally only (the cron's evening runs upload them, "
-            f"{UPLOAD_BUDGET_S // 60} min and 10 days a run, once S3_ARCHIVE_PREFIX is set)")
+        say(f"  no --s3-prefix: this command uploads nothing; the cron's evening runs upload every day folder to "
+            f"its S3_ARCHIVE_PREFIX (CACO-05: s3://cmgp-coastcam/cameras/caco-05/waterline/), at most "
+            f"S3_ARCHIVE_MAX_DAYS (10) a run and {UPLOAD_BUDGET_S // 60} min; with a prefix: {est}")
     if args.dry_run:
-        say("DEM archive backfill: --dry-run, nothing written")
+        say("DEM archive backfill: --dry-run, nothing written and nothing sent")
         return 0
     made = 0
-    for md, (w, stem) in sorted(by_day.items()):
+    for md, (w, stem, lag) in sorted(plan.items()):
         info = read_json(Path(f"{stem}_info.json"))
         note = f"backfilled {md} from {stem.name} (s3_archive.py)"
         items = []
@@ -865,17 +1062,29 @@ def cmd_backfill(args):
         if Path(f"{stem}_info.json").exists():
             items.append(Item(f"{md}_{args.stem_name}_info.json", "the DEM's own record (its archive/dems copy)",
                               copier(Path(f"{stem}_info.json"))))
+        ch = change_map(series, n, w.isoformat(), None)
+        if ch is not None:
+            items.append(Item(f"{md}_{ch.name}", "the week-to-week change map ending on this window (dem_change.py, "
+                                                 "its archive/dems copy)", copier(ch)))
         mt = os.stat(f"{stem}_dem.asc").st_mtime
+        notes = ["backfilled from archive/dems: the window DEM's grids (as GeoTIFF), its info.json"
+                 + (" and the change map ending on it" if ch is not None else " (no change map ending on it was kept)")
+                 + "; no page, map or photo pictures for this day (archive/dems keeps none)",
+                 f"the day is the window's end + {lag} days"
+                 + (f" (the station's usual GNSS-R lag: a live day holds the window ending about "
+                    f"{BACKFILL_LAG_DAYS} days before it)" if lag == BACKFILL_LAG_DAYS
+                    else f" (its usual day, the end + {BACKFILL_LAG_DAYS}, was not free)")
+                 + ", not the file's date (archive/dems copies are rewritten in place)",
+                 "calibration not recorded (archive/dems keeps no record of it); repo_commit is the code that "
+                 "converted the grids"]
+        if datetime.fromtimestamp(mt).date() > w + timedelta(days=max(BACKFILL_DAY_TRIES)):
+            notes.append(f"its grids were last written {iso_local(mt)}, after its day: they are that rewrite's (e.g. "
+                         f"redetect_c2.py --downstream), not what the station showed on {md}")
         m = manifest_base("backfill", md, os.environ.get("STATION_NAME", "").strip() or STATION_DEFAULT,
                           None, info, asc_cells(Path(f"{stem}_dem.asc")), None,
                           {"dem_stem": args.stem_name, "source": f"archive/dems/{stem.name}",
-                           "source_written_local": iso_local(mt),
-                           "s3": day_s3_dir(prefix, md) if prefix else None,
-                           "notes": ["backfilled from archive/dems: the grids only; no page, map or photo "
-                                     "pictures for this day (they were not kept)",
-                                     "the day is the local date the station last wrote this window DEM; "
-                                     "calibration not recorded (archive/dems keeps no record of it); "
-                                     "repo_commit is the code that converted the grids"]})
+                           "source_written_local": iso_local(mt), "day_after_window_end": lag,
+                           "s3": day_s3_dir(prefix, md) if prefix else None, "notes": notes})
         if info.get("window_end") and info.get("window_end") != w.isoformat():
             m["notes"].append(f"its info.json says window_end {info.get('window_end')}, its name {w.isoformat()}")
         folder, res = build_day(adir, md, items, m)
@@ -917,8 +1126,8 @@ def main(argv=None):
         p.add_argument("--aws-timeout", type=float, default=LS_TIMEOUT_S, help="seconds for each aws s3 ls")
         p.add_argument("--aws-timeout-cp", type=float, default=CP_TIMEOUT_S, help="seconds for each aws s3 cp")
         p.add_argument("--window-days", type=int, default=7, help="DEM_WINDOW_DAYS")
-        p.add_argument("--now", default=None, help="(tests) the NUC's local time to act as, ISO (daily: else the run's "
-                                               "start)")
+        p.add_argument("--now", default=None, help="(tests) the NUC's local time to act as, ISO (daily: the run's "
+                                               "start, else --run-start's)")
 
     p = sub.add_parser("daily", help="the cron's step: the day's archive on the evening run, then the uploads")
     common(p)
@@ -931,6 +1140,8 @@ def main(argv=None):
     p.add_argument("--map-days", default="7", help="MAP_WEEK_DAYS")
     p.add_argument("--cal", action="append", help="a calibration file the build used (IO/EO), repeated")
     p.add_argument("--after", default="20:30", help="ARCHIVE_AFTER_LOCAL, HH:MM on the NUC's clock")
+    p.add_argument("--at", default=None, help="(tests) the NUC's local time at this step, ISO (else now; with --now "
+                                              "and no --at, --now's)")
     p.add_argument("--max-days", type=opt_int, default=10, help="S3_ARCHIVE_MAX_DAYS: day folders uploaded a run")
     p.add_argument("--keep-days", type=opt_int, default=None,
                    help="S3_ARCHIVE_KEEP_DAYS: remove local day folders older than this once on S3 ('' = keep all)")
@@ -942,7 +1153,8 @@ def main(argv=None):
     p.add_argument("--stem-name", default="dem_intertidal_7day", help="the 7-day DEM's name in the files")
     p.add_argument("--from", dest="date_from", default=BACKFILL_FROM, help="first window end looked at")
     p.add_argument("--to", dest="date_to", default=None, help="last window end looked at (default yesterday)")
-    p.add_argument("--dry-run", action="store_true", help="print the days and the size; write nothing")
+    p.add_argument("--dry-run", action="store_true", help="print each day to make, the days waiting for S3 and the "
+                                                          "size; write nothing, send nothing (no aws call)")
     p.add_argument("--no-upload", action="store_true", help="make the day folders only")
     p.add_argument("--max-days", type=opt_int, default=None, help="day folders uploaded (default all)")
     p.add_argument("--budget", type=float, default=6 * 3600, help="seconds of uploading (default 6 h)")

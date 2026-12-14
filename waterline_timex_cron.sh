@@ -433,11 +433,12 @@ fi
 : "${CAL_IO_C1=CACO05_c1_20240801_IO.yaml}" "${CAL_EO_C1=CACO05_c1_20251113_EO-CV.yaml}"
 : "${CAL_IO_C2=CACO05_c2_20240801_IO.yaml}" "${CAL_EO_C2=CACO05_c2_20251113_EO-CV.yaml}"
 
-# THE DEM ARCHIVE (step 6d: s3_archive below, s3_archive.py, docs/DEM_ARCHIVE.md). The 7-day DEM's
+# THE DEM ARCHIVE (step 7d: s3_archive below, s3_archive.py, docs/DEM_ARCHIVE.md). The 7-day DEM's
 # products are rebuilt in place three times a day, so one set a day is kept, for change over time: by
-# the evening run (at or after ARCHIVE_AFTER_LOCAL on this computer's clock: the 20:55 run, the day's
-# last), and only when that run rebuilt the 7-day DEM (dem_from_contours.py exit 0 or 3, the signal
-# dem_aerial / dem_aerial_drop use: never an older DEM as the day's), into
+# the first run to reach step 7d at or after ARCHIVE_AFTER_LOCAL on this computer's clock on the day
+# it started (the 20:55 run, the day's last; or a 19:25 run still going then, whose weekly frames made
+# the 20:55 run SKIPPED), and only when that run rebuilt the 7-day DEM (dem_from_contours.py exit 0 or
+# 3, the signal dem_aerial / dem_aerial_drop use: never an older DEM as the day's), into
 # archive/dem_daily/<YYYY-MM-DD>/ (the local date): the DEM, spread and count GeoTIFFs, the DEM's
 # info.json, its page, map, aerial page and KMZ, the change map and the 7-day elevation maps that THIS
 # run wrote, each name starting with the date, and <date>_manifest.json (the window, the counts, the
@@ -448,14 +449,18 @@ fi
 # a call, each call with a timeout; a key already there is never sent again (another size: a
 # WARNING); never sync, --delete, rm or mv. archive/dem_daily/<date>.uploaded then keeps the listing
 # and later runs skip the day. A failed upload (network, credentials, a hung call) is a WARNING, never
-# an ERROR (station_status.py reads ERROR as ALERT); the next evening run takes it up again. The earlier
-# runs print one line and do nothing. An evening run whose 7-day DEM was not rebuilt archives no day.
+# an ERROR (station_status.py reads ERROR as ALERT); a day that fails does not hold up the next; the
+# next evening run takes it up again. The earlier runs print one line and do nothing. An evening run
+# whose 7-day DEM was not rebuilt archives no day.
 #   S3_ARCHIVE_PREFIX     CACO-05: s3://cmgp-coastcam/cameras/caco-05/waterline/. Another station: its
-#                         waterline_station.conf's, else "" (never CACO-05's): the local archive only
-#   ARCHIVE_AFTER_LOCAL   HH:MM on this computer's clock (its crontab's): the runs from then on archive
+#                         waterline_station.conf's (its own folder: CACO-05's is refused), else "": the
+#                         local archive only
+#   ARCHIVE_AFTER_LOCAL   HH:MM on this computer's clock (its crontab's): the first run to reach step 7d
+#                         from then on (on the day it started) archives the day
 #   S3_ARCHIVE_MAX_DAYS   day folders uploaded a run, at most (the catch-up after failed uploads)
 #   S3_ARCHIVE_KEEP_DAYS  "" keeps every local day folder; N removes those older than N days, and only
-#                         once they are on S3 (their .uploaded marker stays)
+#                         once S3 holds this station's copy of each of their files under this prefix
+#                         (their .uploaded marker stays)
 #   S3_ARCHIVE_AWS        the AWS CLI with the station's credentials (cron's PATH has no /usr/local/bin)
 # The history already in archive/dems: --s3-archive-backfill (above; docs/DEM_ARCHIVE.md has the size).
 # These are ': "${NAME=value}"' lines (unset above, so never from the job's environment), not NAME=
@@ -623,10 +628,10 @@ dem_aerial_drop() {
     return 0
 }
 
-# The day's DEM archive (step 6d; THE DEM ARCHIVE above): s3_archive.py daily, on every run, given the
+# The day's DEM archive (step 7d; THE DEM ARCHIVE above): s3_archive.py daily, on every run, given the
 # 7-day DEM's exit this run ($1: 0 or 3 = rebuilt, as for dem_aerial; "" = not built this run), the
 # run's start (bash's SECONDS: only files written since then are archived, never an older picture), the
-# calibration files the build used and the settings above. It acts on the evening run only. The
+# calibration files the build used and the settings above. It acts from ARCHIVE_AFTER_LOCAL on only. The
 # script failing is a WARNING here; no product depends on it.
 s3_archive() {
     [ -n "$DEM_WINDOW_DAYS" ] || return 0
@@ -1400,13 +1405,6 @@ else
     fi
 fi
 
-# 6d. The day's DEM archive (THE DEM ARCHIVE above; s3_archive): every run, after the DEM and runup
-#     steps, given the 7-day DEM's exit this run (win_rc, set in 6b only; empty when 6b did not run:
-#     GNSS-R refused or missing, contours or georectification failed, no calibration, DEM_ENABLE=0).
-#     It archives only on the evening run and only a DEM rebuilt this run; that run also uploads the
-#     days still waiting for S3, whatever its own DEM did.
-s3_archive "${win_rc-}"
-
 # 7b. Camera pointing log (see POINTING_LOG_ENABLE): log only, after the
 #     products so a slow match never holds them up; its failure is a WARNING
 #     (the products are unaffected).
@@ -1426,6 +1424,15 @@ if [ "$DEM_ENABLE" = "1" ]; then
     python3 "$BASE/weekly_frames.py" daily --base "$BASE" --have-lock >> "$LOG" 2>&1 \
         || log "WARNING: weekly frames failed (see above)"
 fi
+
+# 7d. The day's DEM archive (THE DEM ARCHIVE above; s3_archive): every run, after every product step
+#     (the DEM, runup, pointing log and weekly frames: a 19:25 run whose weekly frames hold the lock past
+#     20:55 still archives the day; the 20:55 run is SKIPPED then) and before the status, which reads its
+#     WARNINGs. Given the 7-day DEM's exit this run (win_rc, set in 6b only; empty when 6b did not run:
+#     GNSS-R refused or missing, contours or georectification failed, no calibration, DEM_ENABLE=0). It
+#     archives only from ARCHIVE_AFTER_LOCAL on and only a DEM rebuilt this run; that run also uploads the
+#     days still waiting for S3, whatever its own DEM did.
+s3_archive "${win_rc-}"
 
 # 8. Station health summary (station_status.py): also written to
 #    station_status.txt; exit status 1 = warnings, 2 = alerts. The buoy and

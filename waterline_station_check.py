@@ -236,7 +236,12 @@ def check_value(key, v):
         return None if v == "" or _is_abs_path(v) else \
             "must be \"\" (no timestacks kept) or an absolute path without spaces, wildcards or '..'"
     if key == "S3_ARCHIVE_PREFIX":
-        # s3_archive.py valid_prefix's rule, ending in '/': the station's own folder, never CACO-05's by default
+        # s3_archive.py valid_prefix's rule, ending in '/': the station's own folder, never CACO-05's (the
+        # day's keys have the same names at every station: whichever wrote a date first would keep it, and
+        # CACO-05, which has no station file, would find its own days taken)
+        if v.startswith("s3://cmgp-coastcam/cameras/caco-05/"):
+            return "is CACO-05's S3 folder: a station uploads its DEM archive to its own folder (e.g. " \
+                   "s3://cmgp-coastcam/cameras/caco-07/waterline/), or \"\" keeps it locally only"
         ok = v == "" or (re.match(r"^s3://[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]/([A-Za-z0-9_.+-]+/)*$", v)
                          and "/../" not in v and "/./" not in v)
         return None if ok else \
