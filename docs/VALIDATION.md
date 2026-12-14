@@ -52,6 +52,7 @@ python3 test_partial_lines.py                    # ends "all partial-line tests 
 python3 test_dem_diagnostics.py                  # ends "all DEM diagnostics tests passed"
 python3 test_dem_geotiff_cron.py                 # ends "all DEM GeoTIFF cron tests passed"
 python3 test_dem_aerial.py                       # ends "all aerial page tests passed" (section 2.3b)
+python3 test_s3_archive.py                       # ends "all DEM archive tests passed" (section 2.3c)
 python3 fetch_aerial.py                          # ONCE: the aerial photo for the email's aerial page (section 2.3b)
 python3 test_owg_plots.py                        # ends "all wave-gauge plot tests passed"
 python3 test_georectify_uncertainty.py           # ends "all georectification uncertainty tests passed" (section 4.10)
@@ -453,6 +454,30 @@ the details, the licences and the one-line change for the GPS daily email.
 | The photo's frame | [SYNTH] test | a GeoTIFF in latitude/longitude, one with no projection key (unless `--photo-epsg`), a world-file image whose `.aux.xml` says EPSG:26986, and a photo that does not overlap the DEM are all "no photo" (exit 5, the reason printed); a PixelIsPoint GeoTIFF is placed half a pixel over | same (d) | - |
 | The fetch's robustness | [SYNTH] test, network stood in for | 0.2 m pixels at 42 N take tile level 19; a 720 x 720 m area needs at most 600 tiles; too many tiles: a coarser level, not a failure; a tile timing out twice arrives on the third try; every tile timing out: "try again later", NAIP; a --refresh that falls back to NAIP moves the MassGIS photo to `basemap/old/` | same (e) | - |
 | Stale files | [SYNTH] test | the 7-day DEM not rebuilt (disabled, no calibration, georectification failed, no points, build failed): the older page and KMZ removed with a WARNING; the page failing: a WARNING (never ERROR), the KMZ still moved in | same (f) | - |
+
+### 2.3c The day's DEM archive, locally and on S3 (`s3_archive.py`, the cron's step 6d)
+
+**Claim.** The evening run (at or after `ARCHIVE_AFTER_LOCAL`, 20:30: the 20:55 run) whose 7-day DEM was rebuilt
+(exit 0 or 3, the dem_aerial signal) keeps the day's DEM products in `archive/dem_daily/<YYYY-MM-DD>/` (the DEM,
+spread and count GeoTIFFs, the DEM's info.json, its page, map, aerial page, KMZ, the change map and the 7-day
+elevation maps that this run wrote, every name starting with the date, and a manifest with the window, the
+counts, the calibration files' sha256, the commit and each file's size and sha256), and uploads every day not
+yet there to `s3://cmgp-coastcam/cameras/caco-05/waterline/daily/<YYYY>/<YYYY-MM-DD>/`, **never overwriting**:
+`aws s3 ls`, then `aws s3 cp` of each absent key, one file at a time, each call with a timeout; never `sync`,
+`--delete`, `rm` or `mv`. Earlier runs do nothing; a failed upload is a WARNING and is taken up by the next
+evening run. The history in `archive/dems` goes in once by hand (`--s3-archive-backfill`). docs/DEM_ARCHIVE.md
+has the layout, the commands and the sizes.
+
+| what | data | number | reproduce here | check on the NUC |
+|---|---|---|---|---|
+| The day archived and uploaded | [SYNTH] test, a fake `aws` | 12 files a day, each on S3 under its dated key, the manifest last; the manifest's sha256 match the files; the spread GeoTIFF holds the grid | `python3 test_s3_archive.py` (a) | after a 20:55 run: `grep "DEM archive" logs/timex_cron.log \| tail -3`; `aws s3 ls s3://cmgp-coastcam/cameras/caco-05/waterline/daily/$(date +%Y)/$(date +%F)/` |
+| Once a day, only a rebuilt DEM, only this run's files | [SYNTH] test | 12:30 and 19:25 and 20:29: nothing; DEM exit 1, 4 or not built: nothing; an older map or GeoTIFF: left out (named in the manifest) or made again from the run's `.asc`; a second evening run: nothing changed, no aws call | same (a-e) | the 12:30 run's line `not the day's archiving run` |
+| Never overwritten | [SYNTH] test | a key already on S3 of another size: not uploaded, unchanged there, one WARNING; of the same size: taken as there; every recorded aws call (300+) is `s3 ls` or one-file `s3 cp` under the prefix | same (f, n) | - |
+| Failures and catch-up | [SYNTH] test | credentials refused: a WARNING (no ERROR, no key-like text), no marker; next evening both days uploaded under their own dates; a hung aws killed after its timeout; 14 days waiting with the cap 10: the 10 oldest, then the rest | same (g-i) | - |
+| Another station | [SYNTH] test | no `S3_ARCHIVE_PREFIX` in its `waterline_station.conf`: local archive only, one NOTE, never CACO-05's prefix | same (j); `test_station_overlay.py` (b, e) | - |
+| Backfill | [SYNTH] test | from a fake `archive/dems`: the day each window DEM was last written, the later window of a day, nothing replaced, uploaded with the same rule; `--dry-run` writes nothing | same (l) | `python3 s3_archive.py backfill --base /mnt/I2Rgus_Data/waterline --dry-run` |
+| The blind date | [SYNTH] test | 2024-10-23 never a day, a window holding it never looked at, a calibration named for it never opened | same (m) | - |
+| Size | not measured here (no real products in the sandbox) | about 5-15 MB a day, 2-5 GB a year (estimate: docs/DEM_ARCHIVE.md); the backfill 0.3-0.8 MB a day | - | each day's log line and manifest `total_bytes` |
 
 ### 2.4 Week-to-week change map
 

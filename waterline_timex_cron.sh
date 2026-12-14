@@ -29,6 +29,10 @@
 # By hand, once, never from cron (EXTRA TIMEX below): detect every extra timex
 # (:15/:45) already on the NUC that has no detection yet, all days, then stop:
 #   /mnt/I2Rgus_Data/waterline/waterline_timex_cron.sh --extra-timex-backfill
+# By hand, once, after the 20:55 run (THE DEM ARCHIVE below): a day folder of the
+# local DEM archive from each dated window DEM already in archive/dems, then the
+# uploads to S3 (never overwriting), then stop:
+#   /mnt/I2Rgus_Data/waterline/waterline_timex_cron.sh --s3-archive-backfill
 
 set -u
 
@@ -37,11 +41,13 @@ set -u
 # below); "" = every day (the backfill).
 case "${1:-}" in
     "")
-        xt_backfill=0; xt_window=3 ;;
+        xt_backfill=0; xt_window=3; s3_backfill=0 ;;
     --extra-timex-backfill)
-        xt_backfill=1; xt_window="" ;;
+        xt_backfill=1; xt_window=""; s3_backfill=0 ;;
+    --s3-archive-backfill)
+        xt_backfill=0; xt_window=3; s3_backfill=1 ;;
     *)
-        echo "usage: $0 [--extra-timex-backfill]   (cron: no argument)" >&2
+        echo "usage: $0 [--extra-timex-backfill | --s3-archive-backfill]   (cron: no argument)" >&2
         exit 2 ;;
 esac
 
@@ -394,6 +400,8 @@ log() { echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] $*" >> "$LOG"; }
 # (The station file can only set names; these come from it, never from the
 # environment the job was started with.)
 unset WATERLINE_STAGE CAMS OWG_ENABLE DETECTOR_ARGS CAL_IO_C1 CAL_EO_C1 CAL_IO_C2 CAL_EO_C2
+# ... and the DEM archive's settings (THE DEM ARCHIVE below; S3_ARCHIVE_PREFIX the only one a station file sets)
+unset S3_ARCHIVE_PREFIX ARCHIVE_AFTER_LOCAL S3_ARCHIVE_MAX_DAYS S3_ARCHIVE_KEEP_DAYS S3_ARCHIVE_AWS
 if [ -f "$BASE/waterline_station.conf" ]; then
     if ! python3 "$BASE/waterline_station_check.py" check-overlay --conf "$BASE/waterline_station.conf" \
             2>> "$LOG" > /dev/null; then
@@ -424,6 +432,41 @@ if [ ! -f "$BASE/waterline_station.conf" ] && [ -f "$BASE/detector_c2_window.jso
 fi
 : "${CAL_IO_C1=CACO05_c1_20240801_IO.yaml}" "${CAL_EO_C1=CACO05_c1_20251113_EO-CV.yaml}"
 : "${CAL_IO_C2=CACO05_c2_20240801_IO.yaml}" "${CAL_EO_C2=CACO05_c2_20251113_EO-CV.yaml}"
+
+# THE DEM ARCHIVE (step 6d: s3_archive below, s3_archive.py, docs/DEM_ARCHIVE.md). The 7-day DEM's
+# products are rebuilt in place three times a day, so one set a day is kept, for change over time: by
+# the evening run (at or after ARCHIVE_AFTER_LOCAL on this computer's clock: the 20:55 run, the day's
+# last), and only when that run rebuilt the 7-day DEM (dem_from_contours.py exit 0 or 3, the signal
+# dem_aerial / dem_aerial_drop use: never an older DEM as the day's), into
+# archive/dem_daily/<YYYY-MM-DD>/ (the local date): the DEM, spread and count GeoTIFFs, the DEM's
+# info.json, its page, map, aerial page and KMZ, the change map and the 7-day elevation maps that THIS
+# run wrote, each name starting with the date, and <date>_manifest.json (the window, the counts, the
+# calibration files and their sha256, the commit, each file's size and sha256). A day folder is made
+# whole, then never replaced or added to. Then every day folder not yet on S3 (oldest first, at most
+# S3_ARCHIVE_MAX_DAYS a run) goes to ${S3_ARCHIVE_PREFIX}daily/<YYYY>/<YYYY-MM-DD>/, NEVER
+# OVERWRITING: one `aws s3 ls` of the day, then `aws s3 cp` of each file whose key is absent, one file
+# a call, each call with a timeout; a key already there is never sent again (another size: a
+# WARNING); never sync, --delete, rm or mv. archive/dem_daily/<date>.uploaded then keeps the listing
+# and later runs skip the day. A failed upload (network, credentials, a hung call) is a WARNING, never
+# an ERROR (station_status.py reads ERROR as ALERT); the next evening run takes it up again. The earlier
+# runs print one line and do nothing. An evening run whose 7-day DEM was not rebuilt archives no day.
+#   S3_ARCHIVE_PREFIX     CACO-05: s3://cmgp-coastcam/cameras/caco-05/waterline/. Another station: its
+#                         waterline_station.conf's, else "" (never CACO-05's): the local archive only
+#   ARCHIVE_AFTER_LOCAL   HH:MM on this computer's clock (its crontab's): the runs from then on archive
+#   S3_ARCHIVE_MAX_DAYS   day folders uploaded a run, at most (the catch-up after failed uploads)
+#   S3_ARCHIVE_KEEP_DAYS  "" keeps every local day folder; N removes those older than N days, and only
+#                         once they are on S3 (their .uploaded marker stays)
+#   S3_ARCHIVE_AWS        the AWS CLI with the station's credentials (cron's PATH has no /usr/local/bin)
+# The history already in archive/dems: --s3-archive-backfill (above; docs/DEM_ARCHIVE.md has the size).
+# These are ': "${NAME=value}"' lines (unset above, so never from the job's environment), not NAME=
+# lines: the readers of the cron's column-0 NAME= lines see the same lines (test_station_overlay.py d).
+if [ -f "$BASE/waterline_station.conf" ]; then
+    : "${S3_ARCHIVE_PREFIX=}"
+else
+    : "${S3_ARCHIVE_PREFIX=s3://cmgp-coastcam/cameras/caco-05/waterline/}"
+fi
+: "${ARCHIVE_AFTER_LOCAL=20:30}" "${S3_ARCHIVE_MAX_DAYS=10}" "${S3_ARCHIVE_KEEP_DAYS=}"
+: "${S3_ARCHIVE_AWS=/usr/local/bin/aws}"
 
 # The detector's debug images (see DEBUG_KEEP_DAYS): removes the frame
 # folders directly in folder $1 last changed $2 or more days ago, by their
@@ -577,6 +620,40 @@ dem_aerial_drop() {
         fi
     done
     [ -n "$gone" ] && log "WARNING: the ${DEM_WINDOW_DAYS}-day DEM was not rebuilt ($1): removed the older$gone"
+    return 0
+}
+
+# The day's DEM archive (step 6d; THE DEM ARCHIVE above): s3_archive.py daily, on every run, given the
+# 7-day DEM's exit this run ($1: 0 or 3 = rebuilt, as for dem_aerial; "" = not built this run), the
+# run's start (bash's SECONDS: only files written since then are archived, never an older picture), the
+# calibration files the build used and the settings above. It acts on the evening run only. The
+# script failing is a WARNING here; no product depends on it.
+s3_archive() {
+    [ -n "$DEM_WINDOW_DAYS" ] || return 0
+    python3 "$BASE/s3_archive.py" daily --base "$BASE" --dem-rc "$1" \
+        --run-start "$(( $(date +%s) - SECONDS ))" \
+        --stem "${DEM_STEM}_${DEM_WINDOW_DAYS}day" --series "$DEM_SERIES" --window-days "$DEM_WINDOW_DAYS" \
+        --cams "$CAMS" --map-days "$MAP_WEEK_DAYS" \
+        --cal "$CAL/$CAL_IO_C1" --cal "$CAL/$CAL_EO_C1" \
+        ${CAL_IO_C2:+--cal "$CAL/$CAL_IO_C2"} ${CAL_EO_C2:+--cal "$CAL/$CAL_EO_C2"} \
+        --after "$ARCHIVE_AFTER_LOCAL" --s3-prefix "$S3_ARCHIVE_PREFIX" --max-days "$S3_ARCHIVE_MAX_DAYS" \
+        --keep-days "$S3_ARCHIVE_KEEP_DAYS" --aws "$S3_ARCHIVE_AWS" >> "$LOG" 2>&1 \
+        || log "WARNING: DEM archive (s3_archive.py) failed (see above); the DEM products are unaffected"
+    return 0
+}
+
+# --s3-archive-backfill (by hand; THE DEM ARCHIVE above): s3_archive.py backfill under this run's lock,
+# with the settings above: a day folder from each dated window DEM in DEM_SERIES that no day folder
+# holds, then the uploads (never overwriting). Its lines go to the log and to the terminal.
+s3_archive_backfill() {
+    if [ -z "$DEM_WINDOW_DAYS" ]; then
+        log "DEM archive backfill: DEM_WINDOW_DAYS is empty: no window DEMs, nothing to do"
+        return 0
+    fi
+    python3 "$BASE/s3_archive.py" backfill --base "$BASE" --have-lock --series "$DEM_SERIES" \
+        --window-days "$DEM_WINDOW_DAYS" --stem-name "$(basename "$DEM_STEM")_${DEM_WINDOW_DAYS}day" \
+        --s3-prefix "$S3_ARCHIVE_PREFIX" --aws "$S3_ARCHIVE_AWS" 2>&1 | tee -a "$LOG"
+    [ "${PIPESTATUS[0]}" -eq 0 ] || log "WARNING: DEM archive backfill (s3_archive.py) failed (see above)"
     return 0
 }
 
@@ -884,6 +961,14 @@ fi
 # every day, detected and kept; no other step.
 if [ "$xt_backfill" = "1" ]; then
     extra_timex_step backfill
+    log "=== run end ==="
+    exit 0
+fi
+
+# --s3-archive-backfill (by hand; THE DEM ARCHIVE above): only the DEM archive's
+# backfill (day folders from archive/dems, then the uploads); no other step.
+if [ "$s3_backfill" = "1" ]; then
+    s3_archive_backfill
     log "=== run end ==="
     exit 0
 fi
@@ -1314,6 +1399,13 @@ else
         fi
     fi
 fi
+
+# 6d. The day's DEM archive (THE DEM ARCHIVE above; s3_archive): every run, after the DEM and runup
+#     steps, given the 7-day DEM's exit this run (win_rc, set in 6b only; empty when 6b did not run:
+#     GNSS-R refused or missing, contours or georectification failed, no calibration, DEM_ENABLE=0).
+#     It archives only on the evening run and only a DEM rebuilt this run; that run also uploads the
+#     days still waiting for S3, whatever its own DEM did.
+s3_archive "${win_rc-}"
 
 # 7b. Camera pointing log (see POINTING_LOG_ENABLE): log only, after the
 #     products so a slow match never holds them up; its failure is a WARNING

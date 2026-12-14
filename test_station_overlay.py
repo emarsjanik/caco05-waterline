@@ -62,14 +62,17 @@ stand-in python3 that records each call (and runs waterline_station_check.py for
 stand-in owg.sh. REV (default BASELINE below: the commit before the overlay)
 gives the cron "as before"; update it when the cron changes on purpose. Without
 git or REV, part (a)'s comparison and part (d) are skipped with a SKIP line.
-The cron changed on purpose after REV in two ways: step 7c, the weekly
-frames call (WEEKLY_CALL below), and step 6b's aerial page and Google Earth
+The cron changed on purpose after REV in three ways: step 7c, the weekly
+frames call (WEEKLY_CALL below), step 6b's aerial page and Google Earth
 file of the 7-day DEM (dem_aerial, AERIAL_CALL below, its scratch folder's
-random name read as .aerial.TMP). Part (a) expects exactly those two calls more,
-the weekly one just before station_status.py, the aerial one right after the
-7-day DEM's map, and the aerial step's two log lines (AERIAL_LOG: the stand-in
-python3 writes no files) after the GeoTIFF's; otherwise the same commands, log
-and files.
+random name read as .aerial.TMP), and step 6d's archive of the day's DEM
+products (s3_archive, S3_CALL below, its --run-start read as T). Part (a)
+expects exactly those three calls more, the weekly one just before
+station_status.py, the aerial one right after the 7-day DEM's map, the archive
+one just before the pointing log, and the aerial step's two log lines
+(AERIAL_LOG: the stand-in python3 writes no files) after the GeoTIFF's;
+otherwise the same commands, log and files. Part (b) checks the archive call
+of a station file: no S3 prefix unless the file sets S3_ARCHIVE_PREFIX.
 
 STATION FILES. None are read. The calibration names are created as empty
 files in the temporary folder; no folder of the station is listed.
@@ -147,16 +150,29 @@ AERIAL_AFTER_CALL = "PY /B/dem_map.py /B/dem_intertidal_7day"
 AERIAL_LOG = ["WARNING: aerial page NOT drawn (dem_aerial.py, see above); the DEM page, map and GeoTIFF are fine",
               "WARNING: Google Earth file NOT written (dem_aerial.py, see above)"]
 AERIAL_AFTER_LOG = "WARNING: no dem_intertidal_7day_dem.asc: window DEM GeoTIFF NOT written"
+# the call the cron makes after REV on purpose in step 6d (s3_archive: the day's DEM archive, s3_archive.py), after
+# the DEM and runup steps, just before the pointing log; CACO-05's S3 prefix (no station file); the stand-in python3
+# prints nothing, so the log is unchanged
+S3_CALL = ("PY /B/s3_archive.py daily --base /B --dem-rc 0 --run-start T --stem /B/dem_intertidal_7day "
+           "--series /B/archive/dems --window-days 7 --cams c1 c2 --map-days 7 "
+           "--cal /B/calibration/CACO05_c1_20240801_IO.yaml --cal /B/calibration/CACO05_c1_20251113_EO-CV.yaml "
+           "--cal /B/calibration/CACO05_c2_20240801_IO.yaml --cal /B/calibration/CACO05_c2_20251113_EO-CV.yaml "
+           "--after 20:30 --s3-prefix s3://cmgp-coastcam/cameras/caco-05/waterline/ --max-days 10 --keep-days  "
+           "--aws /usr/local/bin/aws")
+S3_BEFORE = "PY /B/pointing_daily.py "
 
 
 def with_weekly(calls):
-    """REV's calls with the weekly frames call put in just before station_status.py and the aerial call right
-    after the 7-day DEM's map (exactly two more calls)."""
-    out, put = [], False
+    """REV's calls with the weekly frames call put in just before station_status.py, the aerial call right
+    after the 7-day DEM's map and the DEM archive's call just before the pointing log (exactly three more calls)."""
+    out, put, put_s3 = [], False, False
     for c in calls:
         if c.startswith("PY /B/station_status.py ") and not put:
             out.append(WEEKLY_CALL)
             put = True
+        if c.startswith(S3_BEFORE) and not put_s3:
+            out.append(S3_CALL)
+            put_s3 = True
         out.append(c)
         if c == AERIAL_AFTER_CALL:
             out.append(AERIAL_CALL)
@@ -224,7 +240,8 @@ class Run:
         self.b, self.rc, self.out = b, rc, out
         norm = lambda t: t.replace(str(b), "/B")        # noqa: E731
         rd = lambda p: p.read_text() if p.exists() else ""   # noqa: E731
-        tmp = lambda t: re.sub(r"/\.aerial\.[A-Za-z0-9]{6}\b", "/.aerial.TMP", t)   # noqa: E731 (mktemp's name)
+        tmp = lambda t: re.sub(r"--run-start \d+", "--run-start T",          # noqa: E731 (the run's start, epoch s)
+                               re.sub(r"/\.aerial\.[A-Za-z0-9]{6}\b", "/.aerial.TMP", t))   # (mktemp's name)
         self.calls = [tmp(norm(x)) for x in rd(b / "calls.txt").splitlines()]
         self.envs = [norm(x) for x in rd(b / "envs.txt").splitlines()]
         self.log_raw = norm(rd(b / "logs/timex_cron.log"))
@@ -337,7 +354,7 @@ def test_no_station_file(d, old):
     check("the golden run (the cron before the overlay) ran its chain",
           gold.rc == 0 and len(gold.calls) > 15 and "OWG --no-fetch --no-report" in gold.calls, gold.calls)
     check("the golden run has no weekly frames call; the new one exactly one, just before station_status.py",
-          not [c for c in gold.calls if "weekly_frames.py" in c] and len(want) == len(gold.calls) + 2
+          not [c for c in gold.calls if "weekly_frames.py" in c] and len(want) == len(gold.calls) + 3
           and [c for c in new.calls if "weekly_frames.py" in c] == [WEEKLY_CALL]
           and new.calls.index(WEEKLY_CALL) + 1 == next(i for i, c in enumerate(new.calls)
                                                        if c.startswith("PY /B/station_status.py ")),
@@ -348,8 +365,14 @@ def test_no_station_file(d, old):
           and [c for c in new.calls if "dem_aerial.py" in c] == [AERIAL_CALL]
           and new.calls.index(AERIAL_CALL) == new.calls.index(AERIAL_AFTER_CALL) + 1,
           [c for c in new.calls if "dem_aerial.py" in c or "dem_map.py" in c])
+    check("the golden run has no DEM archive call; the new one exactly one (CACO-05's S3 prefix and calibration, "
+          "the 7-day DEM's exit 0), just before the pointing log",
+          not [c for c in gold.calls if "s3_archive.py" in c] and [c for c in new.calls if "s3_archive.py" in c] == [S3_CALL]
+          and new.calls[new.calls.index(S3_CALL) + 1].startswith(S3_BEFORE),
+          [c for c in new.calls if "s3_archive.py" in c])
     check("the same commands in the same order (station_status.py: + --buoy-csv/--gauge-csv; the 7- and 30-day "
-          "maps: + --no-bands; + the weekly frames call before station_status.py; + the aerial call after the 7-day map)", new.calls == want, "\n".join(x for x in set(new.calls) ^ set(want)))
+          "maps: + --no-bands; + the weekly frames call before station_status.py; + the aerial call after the 7-day map; "
+          "+ the DEM archive call before the pointing log)", new.calls == want, "\n".join(x for x in set(new.calls) ^ set(want)))
     check("the same log, line for line (timestamps aside; + the aerial step's two lines after the GeoTIFF's)",
           AERIAL_AFTER_LOG in gold.log.splitlines() and new.log == with_aerial_log(gold.log),
           "\n".join(set(new.log.splitlines()) ^ set(with_aerial_log(gold.log).splitlines())))
@@ -357,7 +380,9 @@ def test_no_station_file(d, old):
           sorted(set(new.files().items()) ^ set(gold.files().items()))[:6])
     check("the same exit status", new.rc == gold.rc)
     env = {"WATERLINE_STAGE": "archive", "CAMS": "c1", "OWG_ENABLE": "0", "DETECTOR_ARGS": "--no-bias-correction",
-           "CAL_IO_C1": "x.yaml", "CAL_EO_C1": "y.yaml", "CAL_IO_C2": "", "CAL_EO_C2": ""}
+           "CAL_IO_C1": "x.yaml", "CAL_EO_C1": "y.yaml", "CAL_IO_C2": "", "CAL_EO_C2": "",
+           "S3_ARCHIVE_PREFIX": "s3://elsewhere/x/", "ARCHIVE_AFTER_LOCAL": "00:00", "S3_ARCHIVE_MAX_DAYS": "99",
+           "S3_ARCHIVE_KEEP_DAYS": "1", "S3_ARCHIVE_AWS": "/tmp/aws"}
     leak = run_cron(make_base(d, "a_env", CRON.read_text()), env)
     check("the same names in the job's environment change nothing (the cron unsets them)",
           leak.calls == want and leak.log == with_aerial_log(gold.log), "\n".join(set(leak.calls) ^ set(want)))
@@ -403,6 +428,15 @@ def test_station_file(d):
                     + (" --eo /B/station_calibration/CACO07_c2_20261201_EO.yaml" if two else "")
                     + " --out-dir /B/.aerial.TMP")
         check(f"{tag}: the aerial page and KMZ with the station's EO files only", aer == [want_aer], aer)
+        s3c = r.py("s3_archive.py")
+        want_cal = (" --cal /B/station_calibration/CACO07_c1_20261201_IO.yaml "
+                    "--cal /B/station_calibration/CACO07_c1_20261201_EO.yaml"
+                    + (" --cal /B/station_calibration/CACO07_c2_20261201_IO.yaml "
+                       "--cal /B/station_calibration/CACO07_c2_20261201_EO.yaml" if two else ""))
+        check(f"{tag}: the DEM archive call: the station's CAMS and calibration, NO S3 prefix (never CACO-05's: "
+              "the file sets none)",
+              len(s3c) == 1 and f" --cams {cams} " in s3c[0] and want_cal + " --after 20:30 " in s3c[0]
+              and " --s3-prefix  --max-days 10 " in s3c[0] and "caco-05" not in s3c[0], s3c)
         maps = [c.split()[4] for c in r.py("daily_elevation_map.py")]
         check(f"{tag}: maps of CAMS only", maps == (["c1", "c1", "c2", "c2"] if two else ["c1", "c1"]), maps)
         check(f"{tag}: the station's buoy, gauge and GNSS-R file; its DEM_MAX_HS; no setup (SETUP_COEF=\"\")",
@@ -430,6 +464,16 @@ def test_station_file(d):
         check(f"{tag}: CACO-05's calibration folder never needed", not (b / "calibration").exists())
     check('RAS_SOURCE="" copies nothing: the copy is guarded (not a glob of /*.c2.ras.tiff)',
           '[ -n "$RAS_SOURCE" ] && cp -pn "$RAS_SOURCE"/*.c2.ras.tiff "$ARCHIVE_RAS"/ 2>/dev/null' in CRON.read_text())
+
+    # a station file with its own S3 prefix: the archive call carries it
+    b = make_base(d, "b_s3", CRON.read_text(), caco05_cal=False, station_cal=STATION_CAL)
+    (b / "waterline_station.conf").write_text(station_conf(b, "c1 c2",
+                                                           S3_ARCHIVE_PREFIX="s3://cmgp-coastcam/cameras/caco-07/waterline/"))
+    r = run_cron(b)
+    check("S3_ARCHIVE_PREFIX in the station file: accepted, the archive call carries it",
+          r.rc == 0 and "check-overlay: waterline_station.conf OK" in r.log
+          and [c for c in r.py("s3_archive.py") if " --s3-prefix s3://cmgp-coastcam/cameras/caco-07/waterline/ " in c],
+          (r.py("s3_archive.py"), r.log[-300:]))
 
     # the pointing log on, one camera: the station's EO, c1 only
     b = make_base(d, "b_point", CRON.read_text(), caco05_cal=False, station_cal=STATION_CAL[:2])
@@ -562,6 +606,8 @@ def test_check_overlay(d):
         "the stage-1 file with WATERLINE_STAGE first and more settings":
             station_conf(b, stage="archive", CAMS="c1", CAL_IO_C2="", CAL_EO_C2=""),
         "CAMS with extra plain spaces (bash splits it into c1 and c2 all the same)": station_conf(b, CAMS=" c1  c2"),
+        "the DEM archive's S3 prefix": station_conf(b, S3_ARCHIVE_PREFIX="s3://cmgp-coastcam/cameras/caco-07/waterline/"),
+        "the DEM archive's S3 prefix empty (local only)": station_conf(b, S3_ARCHIVE_PREFIX=""),
     }
     for what, text in good.items():
         res = wsc.check_overlay(text)
@@ -602,6 +648,11 @@ def test_check_overlay(d):
         ("a bad gauge", full.replace('TIDE_GAUGE="8447930"', 'TIDE_GAUGE="844793"'), "TIDE_GAUGE"),
         ("a bad gross range", full + 'GNSSR_QC_GROSS_M="4,-3"\n', "GNSSR_QC_GROSS_M"),
         ("an unknown time zone", full.replace("America/New_York", "America/Nowhere_Town"), "STATION_TZ"),
+        ("an S3 prefix that is a local path", full + 'S3_ARCHIVE_PREFIX="/mnt/I2Rgus_Data/x/"\n', "S3_ARCHIVE_PREFIX"),
+        ("an S3 prefix without its final /", full + 'S3_ARCHIVE_PREFIX="s3://cmgp-coastcam/cameras/caco-07"\n',
+         "S3_ARCHIVE_PREFIX"),
+        ("an S3 prefix with a space", full + 'S3_ARCHIVE_PREFIX="s3://cmgp-coastcam/my folder/"\n', "S3_ARCHIVE_PREFIX"),
+        ("a DEM archive setting that is the cron's own", full + 'ARCHIVE_AFTER_LOCAL="00:00"\n', "not a name"),
         ("a bad stage", full + 'WATERLINE_STAGE="stage1"\n', "WATERLINE_STAGE"),
         ("cameras c2 alone", full.replace('CAMS="c1 c2"', 'CAMS="c2"'), "CAMS"),
         ("CAMS with a no-break space (bash keeps 'c1\u00a0c2' one word)",
