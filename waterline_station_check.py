@@ -33,7 +33,8 @@ never needs it: it has no waterline_station.conf.
                    Then each value is checked for its key (numbers, 0/1
                    switches, absolute paths without spaces, file names, the
                    cameras, the time zone, detector options that would move
-                   the cron's own folders), the two cameras' calibration names
+                   the cron's own folders, the DEM archive's S3 prefix
+                   s3://bucket/path/), the two cameras' calibration names
                    against CAMS, and, unless WATERLINE_STAGE="archive" (stage 1,
                    which runs no Python), that the file names every station
                    fact CACO-05's default would otherwise silently supply
@@ -110,7 +111,7 @@ CAPABILITIES = "overlay-1 storm-alerts-1 station-setup-1"
 # check-overlay: the names a waterline_station.conf may set
 # ---------------------------------------------------------------------
 
-# Every name the station file may set (docs: design 7.1, plus RAS_SOURCE).
+# Every name the station file may set (docs: design 7.1, plus RAS_SOURCE and S3_ARCHIVE_PREFIX).
 ALLOWED_KEYS = (
     # stage, cameras and calibration
     "WATERLINE_STAGE", "CAMS", "CAL", "CAL_IO_C1", "CAL_EO_C1", "CAL_IO_C2", "CAL_EO_C2",
@@ -118,6 +119,8 @@ ALLOWED_KEYS = (
     "GNSSR_SPLINE", "TIDE_GAUGE", "GAUGE_CSV", "WAVE_BUOY", "WAVES_CSV", "DEM_MAX_HS", "SETUP_COEF",
     # switches
     "DETECTOR_ARGS", "OWG_ENABLE", "RUNUP_ENABLE", "POINTING_LOG_ENABLE", "ARCHIVE_PRODUCTS", "RAS_SOURCE",
+    # where the day's DEM archive goes on S3 (s3_archive.py; optional: without it, the local archive only)
+    "S3_ARCHIVE_PREFIX",
     # settings the Python scripts read from the environment (exported)
     "GNSSR_ANTENNA_NAVD88_M", "STATION_TZ", "GEOTIFF_EPSG", "STATION_NAME", "STATION_PROVISIONAL",
     "STATION_WAVE_CURRENCY", "GNSSR_QC_GROSS_M",
@@ -163,7 +166,8 @@ FORBIDDEN_KEYS = {
 # A stage-2 file (WATERLINE_STAGE not "archive") must name these: without them the cron would use
 # CACO-05's value without a word (its calibration, GNSS-R file, gauge, buoy, antenna height, setup
 # coefficient, time zone, owg.sh with CACO-05's recipients ...). These are the names of setup's own
-# full file (design 7.1), except STATION_PROVISIONAL, ARCHIVE_PRODUCTS and RAS_SOURCE.
+# full file (design 7.1), except STATION_PROVISIONAL, ARCHIVE_PRODUCTS and RAS_SOURCE. (S3_ARCHIVE_PREFIX,
+# which setup does not write, is optional too: without it the DEM archive stays local.)
 STAGE2_REQUIRED = (
     "CAMS", "CAL", "CAL_IO_C1", "CAL_EO_C1", "CAL_IO_C2", "CAL_EO_C2",
     "GNSSR_SPLINE", "TIDE_GAUGE", "GAUGE_CSV", "WAVE_BUOY", "WAVES_CSV", "DEM_MAX_HS", "SETUP_COEF",
@@ -231,6 +235,18 @@ def check_value(key, v):
     if key == "RAS_SOURCE":
         return None if v == "" or _is_abs_path(v) else \
             "must be \"\" (no timestacks kept) or an absolute path without spaces, wildcards or '..'"
+    if key == "S3_ARCHIVE_PREFIX":
+        # s3_archive.py valid_prefix's rule, ending in '/': the station's own folder, never CACO-05's (the
+        # day's keys have the same names at every station: whichever wrote a date first would keep it, and
+        # CACO-05, which has no station file, would find its own days taken)
+        if v.startswith("s3://cmgp-coastcam/cameras/caco-05/"):
+            return "is CACO-05's S3 folder: a station uploads its DEM archive to its own folder (e.g. " \
+                   "s3://cmgp-coastcam/cameras/caco-07/waterline/), or \"\" keeps it locally only"
+        ok = v == "" or (re.match(r"^s3://[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]/([A-Za-z0-9_.+-]+/)*$", v)
+                         and "/../" not in v and "/./" not in v)
+        return None if ok else \
+            'must be "" (the DEM archive kept locally only) or s3://<bucket>/<path>/ ending in "/" (e.g. ' \
+            's3://cmgp-coastcam/cameras/caco-07/waterline/)'
     if key in ("CAL_IO_C1", "CAL_EO_C1", "CAL_IO_C2", "CAL_EO_C2"):
         if v == "" and key.endswith("C2"):
             return None
