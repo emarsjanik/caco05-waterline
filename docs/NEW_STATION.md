@@ -106,7 +106,10 @@ and the
 DEM frame and waterline frame in one frozen look, and the two MP4 videos made from the final weeks
 (`archive/weekly/video/`; they need ffmpeg). The storm watch in full mode adds its storm frames to those
 videos (docs/STORM_WATCH_ALERTS_MODE.md). The weekly step runs only while `DEM_ENABLE=1`; in stage 1 the
-cron stops before it.
+cron stops before it. The evening run (the first to reach step 7d from 20:30 on the station's clock) whose
+7-day DEM was rebuilt also keeps that day's DEM products, dated, in `archive/dem_daily/<date>/`
+(docs/DEM_ARCHIVE.md); they go to S3 only when the file sets `S3_ARCHIVE_PREFIX` (below), never to CACO-05's
+folder (refused).
 
 Setup's full file (the CACO07 names and numbers are examples):
 
@@ -211,6 +214,7 @@ The file is git-ignored, like `storm_watch_station.conf`, `station_calibration/`
 | `POINTING_LOG_ENABLE` | `1` runs the daily camera pointing log (`pointing_daily.py`). Keep it `0` on a one-camera station: pointing_daily.py would still try c2 with CACO-05's EO. | `1` | `0` |
 | `ARCHIVE_PRODUCTS` | The other Argus products kept in `archive/images_<product>` (about 4.5 GB a year per product per camera). | `bright dark snap var` | `""` |
 | `RAS_SOURCE` | Where the c2 timestacks are copied from (about 100 GB a year). `""` keeps none. | `/mnt/I2Rgus_Data/ImageProducts/products` | `""` |
+| `S3_ARCHIVE_PREFIX` | Where the day's DEM archive is uploaded, never overwriting (docs/DEM_ARCHIVE.md): the station's own folder, `s3://<bucket>/<path>/`, ending in `/` (e.g. `s3://cmgp-coastcam/cameras/caco-07/waterline/`). Not set or `""`: the archive is kept locally only (one NOTE a run). CACO-05's folder (`s3://cmgp-coastcam/cameras/caco-05/...`) is refused: the key names are the same at every station. Optional (setup does not write it yet): add it by hand. | `s3://cmgp-coastcam/cameras/caco-05/waterline/` (no station file) | not written |
 
 **Exported: read by the Python steps from the environment** (`station_env.py`, which checks each value)
 
