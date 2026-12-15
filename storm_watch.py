@@ -19,7 +19,8 @@ CACO-05), and when strong weather is forecast within the lead time
      the first 3 usable days, then a 7-day one;
   5. it maps the change, pre against post, with dem_change.py (like for
      like: the pre DEM is rebuilt from the current ground file with the
-     post DEM's options), and emails the erosion/accretion map and volumes.
+     post DEM's options), and emails the erosion/accretion map and volumes,
+     with a one-page summary in plain words first (storm_summary.py, below).
 A forecast storm that never arrives is closed as a FALSE ALARM; one whose
 waves came as part of another event's storm is closed as MERGED into it. A
 storm the forecast missed is opened from the observed waves at once (also
@@ -121,11 +122,22 @@ builder reads them there, so this job still writes only under archive/storm_watc
 yet (the cron's weekly_frames.py daily makes it): a NOTE, tried again while the event is open. A drawing
 failure is a NOTE in the event's log.txt and never stops the event. Alerts mode: no frames.
 
+THE STORM SUMMARY PAGE (storm_summary.py). After each change map, "What the storm did to the beach" in plain words
+for anyone (a beach manager, the public, a phone): the map of only where the beach measurably changed (red lower,
+blue higher) over the aerial photo, the sand lost and gained, the typical lowering, the share that changed, a
+verdict, the typical cross-shore profile before and after, the storm's waves, and a CAUTION banner when the numbers
+may not mean sand moved; and the same map for Google Earth. Drawn by storm_summary.py in a subprocess (a crash or a
+hang past 300 s is a NOTE in the event's log.txt and never stops the event), into change_<part>/ of the event; the
+report email attaches it first and opens with an "IN SHORT:" paragraph (its numbers computed here from the same
+grids, so they come also when the drawing fails). Alerts mode: none. Redraw: storm_summary.py --event <id>.
+
 FILES (on the station, BASE = /mnt/I2Rgus_Data/waterline):
   archive/storm_watch/state.json       the events (survives reboots and missed days)
   archive/storm_watch/events/<id>/     one folder per event: pre/, post3/, post7/,
                                        change_post3/, change_post7/, emails/, event.json, log.txt,
                                        frames/ (the storm frames and frames.json, below)
+  .../change_<part>/storm_summary_<part>.png, .kmz, .json
+                                       the plain-language page, its Google Earth file and its numbers
   archive/storm_watch/events.csv       alerts mode: one row per closed event
   archive/storm_watch/forecasts/<date>/  each run's raw responses, gzipped (an audit trail)
   archive/storm_watch/work/            the working copy of the ground rows (removed when idle)
@@ -2354,12 +2366,17 @@ class SettingsError(Exception):
     pass
 
 
-def subprocess_runner(argv, log_path=None):
-    """Runs a repository script (sys.executable). -> (exit code, stdout+stderr). Output appended to log_path."""
+def subprocess_runner(argv, log_path=None, timeout=None):
+    """Runs a repository script (sys.executable). -> (exit code, stdout+stderr). Output appended to log_path.
+    timeout (s): the script is stopped after it (exit code 124, as timeout(1) gives)."""
     try:
         p = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True,
-                           cwd=str(HERE))
+                           cwd=str(HERE), timeout=timeout)
         rc, out = p.returncode, p.stdout or ""
+    except subprocess.TimeoutExpired as exc:
+        got = exc.output or ""
+        got = got.decode(errors="replace") if isinstance(got, bytes) else got
+        rc, out = 124, f"{got}\n(stopped: still running after {timeout:g} s)"
     except OSError as exc:
         rc, out = 1, f"could not run {argv[:2]}: {exc}"
     if log_path:
@@ -2370,6 +2387,16 @@ def subprocess_runner(argv, log_path=None):
         except OSError:
             pass
     return rc, out
+
+
+def takes_timeout(fn):
+    """True when a runner accepts a timeout= keyword."""
+    import inspect
+    try:
+        ps = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(p.name == "timeout" or p.kind == p.VAR_KEYWORD for p in ps)
 
 
 class Ctx:
@@ -2415,8 +2442,11 @@ class Ctx:
         if text not in self.warnings:
             self.warnings.append(text)
 
-    def run(self, argv, log_path=None):
+    def run(self, argv, log_path=None, timeout=None):
+        """A script through the runner; `timeout` (s) reaches a runner that takes one (subprocess_runner)."""
         self.argvs.append([str(a) for a in argv])
+        if timeout is not None and takes_timeout(self.runner):
+            return self.runner([str(a) for a in argv], log_path, timeout=timeout)
         return self.runner([str(a) for a in argv], log_path)
 
     @property
@@ -2659,6 +2689,61 @@ def do_change(ctx, E, part, segs):
                  f"{post['window'][0]}..{post['window'][1]}; intertidal beach only"], ed / "log.txt")
     del dc
     return res
+
+
+SUMMARY_SCRIPT = HERE / "storm_summary.py"      # the plain-language page (a test swaps in a stand-in)
+SUMMARY_TIMEOUT_S = 300                          # a run of it is stopped after this
+
+
+def storm_summary_mod():
+    if str(HERE) not in sys.path:
+        sys.path.insert(0, str(HERE))
+    import storm_summary
+    return storm_summary
+
+
+def summary_note(ctx, E, text):
+    """A NOTE in the run line and the event's log.txt: never an ERROR or WARNING (station_status counts those)."""
+    msg = f"{E['id']}: {text}".replace("ERROR", "error").replace("WARNING", "warning")
+    ctx.note(msg)
+    event_log(ctx, E, "NOTE: " + msg)
+
+
+def storm_summary_step(ctx, E, part):
+    """After a change map: the plain-language page and its Google Earth file (storm_summary.py, in a subprocess
+    stopped after SUMMARY_TIMEOUT_S: a plotting crash or hang never stops the event), into change_<part>/. The
+    numbers of the email's IN SHORT paragraph are computed here (no plotting), from the same grids, so they come
+    also when the drawing fails. The change record gets summary_png / summary_kmz (relative to the event folder)
+    and summary (the headline numbers, the verdict, the caution lines, the IN SHORT lines). A failure is a NOTE in
+    the event's log.txt, never an ERROR or WARNING; the event goes on. Alerts mode: none (no DEM)."""
+    c = E["change"].get(part) or {}
+    if ctx.alerts or not ctx.writes or c.get("status") != "map":
+        return
+    ed = evdir(ctx, E)
+    cdir = ed / f"change_{part}"
+    try:
+        r = storm_summary_mod().event_numbers(ed, part)
+        c["summary"] = {k: r[k] for k in ("verdict", "verdict_sentence", "headline", "cautions", "in_short")}
+    except Exception as exc:
+        summary_note(ctx, E, f"storm summary numbers of {part} not made ({type(exc).__name__}: {str(exc)[:120]})")
+    png, kmz = cdir / f"storm_summary_{part}.png", cdir / f"storm_summary_{part}.kmz"
+    rc, out = ctx.run([sys.executable, str(SUMMARY_SCRIPT), "--event-dir", str(ed), "--part", part,
+                       "--base", str(ctx.base)], ed / "log.txt", timeout=SUMMARY_TIMEOUT_S)
+    for p in cdir.glob("storm_summary_*.part"):        # a run stopped while writing
+        try:
+            p.unlink()
+        except OSError:
+            pass
+    for key, p in (("summary_png", png), ("summary_kmz", kmz)):
+        if p.exists():
+            c[key] = os.path.relpath(str(p), str(ed))
+    if rc != 0 or not png.exists() or not kmz.exists():
+        why = ("stopped after %g s" % SUMMARY_TIMEOUT_S if rc == 124 else f"storm_summary.py exit {rc}")
+        missing = [p.name for p in (png, kmz) if not p.exists()]
+        summary_note(ctx, E, f"storm summary of {part}: " + (f"{', '.join(missing)} not written" if missing else
+                                                              "written with a problem") + f" ({why}; see log.txt)")
+    else:
+        event_log(ctx, E, f"storm summary {part}: {png.name}, {kmz.name}")
 
 
 def per_camera_change(ctx, E, a, b, post_window, cdir, turned):
@@ -3233,6 +3318,8 @@ def change_for(ctx, E, part, segs):
         E["change"][part] = {"status": "no map", "why": why}
     else:
         E["change"][part] = do_change(ctx, E, part, segs)
+        if E["change"][part].get("status") == "map":
+            storm_summary_step(ctx, E, part)
     c = E["change"][part]
     hist(ctx, E, f"change {part}: " + (f"{c.get('cells_compared')} cells, median {c.get('median_m'):+.2f} m, erosion "
                                        f"{c['erosion']['volume_m3']:+.0f} m3" if c.get("status") == "map"
@@ -4018,7 +4105,8 @@ def needed_from(ctx, state):
 # --------------------------------------------------------------------------------------------
 
 MIME = {".png": ("image", "png"), ".jpg": ("image", "jpeg"), ".jpeg": ("image", "jpeg"), ".tif": ("image", "tiff"),
-        ".tiff": ("image", "tiff"), ".txt": ("text", "plain"), ".json": ("application", "json")}
+        ".tiff": ("image", "tiff"), ".txt": ("text", "plain"), ".json": ("application", "json"),
+        ".kmz": ("application", "vnd.google-earth.kmz")}
 MAX_ATTACH = 10 * 1024 * 1024
 EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(\.[\w-]+)+")
 
@@ -4396,7 +4484,15 @@ def compose(ctx, state, E, m):
         subj = (f"Beach change after the {sdt} storm: "
                 + (f"first look ({plural(cfg['STORM_POST1_USABLE'], 'usable day')})" if part == "post3"
                    else f"{cfg['STORM_POST_DAYS']}-day map"))
-        lines = ["STORM:"] + storm_lines(E, cfg) + ["", f"DEMS (dem_from_contours.py, the cron's "
+        sm = c.get("summary") if c.get("status") == "map" else None
+        spng = ev_path(ctx, E, c.get("summary_png")) if c.get("summary_png") else None
+        lines = []
+        if sm and sm.get("in_short"):
+            lines = (["IN SHORT:"] + [f"  {ln}" for ln in sm["in_short"]]
+                     + ([f"  The one-page summary for anyone is attached first ({Path(spng).name})"
+                         + (f"; {Path(c['summary_kmz']).name} opens it in Google Earth" if c.get("summary_kmz")
+                            else "") + "."] if spng and Path(spng).exists() else []) + [""])
+        lines += ["STORM:"] + storm_lines(E, cfg) + ["", f"DEMS (dem_from_contours.py, the cron's "
                                                     f"{cron_window_days(ctx.cron)}-day DEM options: "
                                                     f"{opts_text(ctx)}):", dem_line("pre", E["pre"]),
                                                dem_line(part, E[part])]
@@ -4412,9 +4508,13 @@ def compose(ctx, state, E, m):
         lines += ["", "CAVEATS: one storm's change from two camera DEMs; the level of detection covers the "
                       "repeatability of the crossings, not errors shared by a whole window (water level, setup, "
                       "pointing); see docs/VALIDATION.md 2.10."]
+        if spng:
+            att.append(spng)                       # first: the page for anyone (it has the priority under MAX_ATTACH)
         if c.get("png"):
             att.append(ev_path(ctx, E, c["png"]))
         att += [p for p in (map_png(ctx, E, "pre"), map_png(ctx, E, part)) if p]
+        if c.get("summary_kmz"):
+            att.append(ev_path(ctx, E, c["summary_kmz"]))   # last: Google Earth, if it still fits
         tifs = tif_paths(ctx, E, "pre") + tif_paths(ctx, E, part)
         if tifs:
             lines += ["", f"GeoTIFFs (EPSG:{os.environ.get('GEOTIFF_EPSG') or '6348'}, NAVD88): " + ", ".join(tifs)]

@@ -1,0 +1,1407 @@
+#!/usr/bin/env python3
+"""
+What The Storm Did To The Beach: A One-Page Summary Anyone Can Read
+=====================================================================
+The storm watch (storm_watch.py) maps the change of the intertidal beach,
+pre-storm DEM against post-storm DEM, with dem_change.py: a two-panel map in
+UTM metres and a list of numbers, made for scientists. This script draws ONE
+plain-language page from the same grids, for a beach manager, the public or a
+colleague on a phone, and a Google Earth file of the same map:
+
+  * a MAP of only where the beach measurably changed, over the aerial photo
+    fetch_aerial.py keeps in basemap/ (read with dem_aerial.py's own
+    find_photo / load_photo / photo_crop), else over a light background with
+    the pre-storm DEM as faint grey shading: red = sand lost (beach lower),
+    blue = sand gained (beach higher), darker = more, on a symmetric scale
+    whose limit is the first of 0.25, 0.5, 0.75, 1, 1.5, 2 m at or above the
+    98th percentile of the coloured cells' change; the cells compared but
+    within their level of detection under a light grey veil ("measured, no
+    clear change"); cells not compared not drawn. A scale bar, a north arrow,
+    "OCEAN" on the seaward side, no UTM numbers, a legend in words;
+  * the HEADLINE: the sand lost and gained (m3 over m2, and dump-truck loads
+    of 10 m3), how much the beach dropped where it changed (the median of the
+    erosion cells, and their 5th percentile as "up to": not the raw minimum),
+    the share of the measured beach that changed measurably, the level of
+    detection, and a verdict ("Mostly erosion", "Mostly accretion", "Mixed:
+    erosion and accretion", "Little measurable change");
+  * the BEACH PROFILE: the typical cross-shore profile before and after (the
+    medians of the compared cells in bins one cell wide across the beach);
+    the cross-shore axis is the minor principal axis of the compared cells
+    (a patch not twice as long as wide: the downhill direction of a plane
+    through the pre DEM), seaward where the pre DEM falls; STORM_FACING
+    (deg true) overrides both;
+  * the WAVES: the hourly beach-equivalent wave height the storm watch reads
+    (storm_watch.read_observed) from the pre window's start to the post
+    window's end, with the Before / Storm / After bands and the peak;
+  * a CAUTION banner whenever the numbers may not mean sand moved: dem_change's
+    uniform-change WARNING, its "only N cells compared" NOTE, the wave-setup
+    flag of change_summary.json, a camera that turned in the post window but
+    not in the pre, a rebuilt pre DEM that drifted from the original by more
+    than the level of detection;
+  * a footer: only the intertidal beach is measured (the dune, the bluff and
+    the upper beach need a GPS or drone survey), the station, the time, and
+    the technical files.
+
+THE NUMBERS are the change map's own: the volumes and areas are the sums over
+the significant cells of the _sig grid, recomputed from the grids exactly as
+storm_watch.change_numbers does (so they equal change_summary.json's), over
+the compared intertidal cells only: not a sediment budget. Rounded for
+reading: m3 and m2 to 2 significant figures, heights to 0.05 m, shares to
+whole percent.
+
+FILES. Storm mode (storm_watch.py runs it after each change map, in a
+subprocess with a timeout; a failure is a NOTE and never stops the event):
+change_<part>/storm_summary_<part>.png, .kmz and .json in the event folder,
+nothing anywhere else. Standalone (any two dem_from_contours.py stems): the
+change map (dem_change.compare, not rebuilt like for like), its grids and
+dem_change.txt, the page and the KMZ, all in --out (default
+archive/storm_summary/<pre>_to_<post>/, never next to the DEMs, never in
+archive/dems/).
+
+The 23 Oct 2024 blind check: a stem, event or window naming 2024-10-23 is
+refused (exit 2) before anything named for it is opened.
+
+Usage:
+    python3 storm_summary.py --pre archive/dems/dem_2026-11-05_7d --post archive/dems/dem_2026-11-19_7d \\
+        [--out DIR] [--title TEXT] [--base BASE]
+    python3 storm_summary.py --event 2026-11-09_fc [--base BASE]     redraw an event's page(s) from its folder
+    python3 storm_summary.py --list [--base BASE]                     the events with change maps
+    python3 storm_summary.py --event-dir DIR --part post3 [--base BASE]   (storm_watch.py's own call)
+Exit status: 0 drawn; 1 nothing to draw or a drawing failed; 2 refused (bad arguments, the blind date).
+"""
+
+import argparse
+import contextlib
+import html
+import io
+import json
+import math
+import os
+import re
+import sys
+import textwrap
+import zipfile
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+import dem_change       # noqa: E402
+import geo_utm          # noqa: E402
+import station_env      # noqa: E402
+import storm_watch as sw  # noqa: E402
+
+PAGE_W_IN, PAGE_H_IN, DPI = 16.0, 10.0, 100         # 1600 x 1000 px (taller only by the tag and a caution banner)
+NICE_LIMITS = (0.25, 0.5, 0.75, 1.0, 1.5, 2.0)      # the colour scale's limit, m
+CLASS_STEP = {0.25: 0.05, 0.5: 0.1, 0.75: 0.25, 1.0: 0.2, 1.5: 0.5, 2.0: 0.5}   # its classes, m (round edges)
+NBSP = "\u00a0"                                      # between a number and its unit on the page (never split)
+TRUCK_M3 = 10.0                                      # one dump-truck load
+MIN_BIN_CELLS = 5                                    # a profile bin needs this many compared cells
+MIN_UNIFORM_CELLS = 50                               # dem_change.py's --min-uniform-cells
+MIN_LOD_M = 0.05                                     # dem_change.py's --min-lod (standalone mode)
+LITTLE_SHARE = 0.10                                  # under this share of significant cells: little change
+DOMINANT = 2.0                                       # one side's volume this many times the other's: "mostly"
+ROUND_RATIO = 2.0                                    # principal variances closer than this: no long axis
+MAP_MARGIN_M = 20.0
+MIN_MAP_M = 60.0
+KMZ_UPSAMPLE = 4
+TIMEOUT_S = 300                                      # storm_watch.py's limit on this script's run
+BLIND = sw.BLIND_DATE                                # 2024-10-23: never read, never replayed
+BLIND_NAMES = (BLIND, BLIND.replace("-", ""))
+
+# ink and surfaces (dem_figure's); colour is only data
+INK, INK2, MUTED, AXIS, GRID = "#1f1e1c", "#52514e", "#898781", "#c3c2b7", "#e6e5df"
+LOST = ["#f7b0aa", "#ee827b", "#e05452", "#b8302f", "#7d1a1b"]      # red arm, light -> dark (sand lost)
+GAINED = ["#9dc8f7", "#6aabf1", "#338ced", "#1b64be", "#0e3d7e"]    # blue arm, light -> dark (sand gained)
+NOT_SIG = {"photo": ("#ecebe8", 0.72), "plain": ("#a3a29c", 0.55)}  # measured, no clear change (face, alpha)
+PLAIN_FACE = "#f7f6f2"                                               # no photo: the background
+PRE_SHADE = ("#cfcec8", "#eeede8")                                   # no photo: the pre DEM, low -> high
+CAUTION = "#dc3c3d"
+BAND = {"Before": "#ecebe7", "Storm": "#f5e3d3", "Between": "#f5e3d3", "After": "#ecebe7"}
+WAVE_LINE = "#3c4650"
+BEFORE_LINE = "#8f8e89"
+
+
+class Refused(Exception):
+    """A request this script will not do (the blind date, a forbidden output folder): exit 2."""
+
+
+class NothingToDraw(Exception):
+    """No change map to draw from: exit 1."""
+
+
+# ---------------------------------------------------------------------
+# rounding and words
+# ---------------------------------------------------------------------
+
+def sig2(x):
+    """x to 2 significant figures."""
+    x = float(x)
+    if x == 0 or not np.isfinite(x):
+        return 0.0
+    return round(x, 1 - int(math.floor(math.log10(abs(x)))))
+
+
+def fmt_num(x):
+    """|x| to 2 significant figures, with thousands separators: 1234 -> '1,200', 4.26 -> '4.3', 0.37 -> '0.37'."""
+    v = abs(sig2(x))
+    if v >= 100:
+        return f"{v:,.0f}"
+    if v >= 10:
+        return f"{v:.0f}"
+    if v >= 1:
+        s = f"{v:.1f}"
+        return s[:-2] if s.endswith(".0") else s
+    return f"{v:.2g}"
+
+
+def r05(x):
+    """x to the nearest 0.05."""
+    return round(round(float(x) / 0.05) * 0.05, 2)
+
+
+def fmt_h(x):
+    """A height (m) to 0.05 m: '0.30', or 'less than 0.05'."""
+    v = r05(abs(x))
+    return "less than 0.05" if v < 0.05 else f"{v:.2f}"
+
+
+def fmt_pct(share):
+    p = 100.0 * float(share or 0)
+    return "less than 1" if 0 < p < 0.5 else f"{p:.0f}"
+
+
+def nice_limit(values):
+    """The colour scale's limit: the first of NICE_LIMITS at or above the 98th percentile of |values|."""
+    v = np.abs(np.asarray(values, float))
+    v = v[np.isfinite(v)]
+    p98 = float(np.percentile(v, 98)) if v.size else 0.0
+    for L in NICE_LIMITS:
+        if L >= p98 - 1e-9:
+            return L
+    return NICE_LIMITS[-1]
+
+
+def is_blind(text):
+    return any(b in str(text) for b in BLIND_NAMES)
+
+
+def window_has_blind(a, b):
+    try:
+        return bool(a and b and str(a)[:10] <= BLIND <= str(b)[:10])
+    except TypeError:
+        return False
+
+
+# ---------------------------------------------------------------------
+# the numbers (no plotting: storm_watch.py computes them in its own process)
+# ---------------------------------------------------------------------
+
+def headline_numbers(diff, sig, cell, lod=None):
+    """The headline from the _diff/_sig grids, the sums exactly as storm_watch.change_numbers makes them (so they
+    equal change_summary.json's), and the typical / largest drop and rise of the significant cells (median; 95th
+    percentile of the drops = the 5th percentile of the erosion cells' change)."""
+    area = float(cell) ** 2
+    ok = np.isfinite(diff)
+    n = int(ok.sum())
+    s_ok = np.isfinite(sig)
+    with np.errstate(invalid="ignore"):
+        ero, acc = s_ok & (sig < 0), s_ok & (sig > 0)
+    h = {"cells_compared": n, "area_m2": round(n * area, 1), "cell_m": float(cell), "lod_median_m": lod}
+    for key, m in (("erosion", ero), ("accretion", acc)):
+        h[key] = {"cells": int(m.sum()), "area_m2": round(float(m.sum() * area), 1),
+                  "volume_m3": round(float(np.sum(sig[m]) * area), 1)}
+    h["net_m3"] = round(float(np.sum(sig[s_ok]) * area), 1)
+    h["significant_share"] = round(float(s_ok.sum()) / n, 3) if n else None
+    drops, rises = -sig[ero], sig[acc]
+    h["drop_typical_m"] = round(float(np.median(drops)), 3) if drops.size else None
+    h["drop_max_m"] = round(float(np.percentile(drops, 95)), 3) if drops.size else None
+    h["rise_typical_m"] = round(float(np.median(rises)), 3) if rises.size else None
+    h["rise_max_m"] = round(float(np.percentile(rises, 95)), 3) if rises.size else None
+    return h
+
+
+def verdict_of(h):
+    """-> (verdict, one plain sentence) from the headline numbers."""
+    n = h.get("cells_compared") or 0
+    ve, va = abs(h["erosion"]["volume_m3"]), abs(h["accretion"]["volume_m3"])
+    if not n:
+        return "No measured change", "No part of the beach was measured both before and after."
+    if (h.get("significant_share") or 0) < LITTLE_SHARE or ve + va == 0:
+        return ("Little measurable change",
+                "Most of the measured beach is as high as before, within what the cameras can tell apart.")
+    if ve >= DOMINANT * va:
+        return "Mostly erosion", "Sand was lost: where the beach changed, it is mostly lower than before."
+    if va >= DOMINANT * ve:
+        return "Mostly accretion", "Sand was gained: where the beach changed, it is mostly higher than before."
+    return "Mixed: erosion and accretion", "Sand moved both ways: some parts of the beach are lower, others higher."
+
+
+def headline_texts(h, verdict, plain=False):
+    """The headline's sentences: {'lost', 'gained', 'change', 'share'}. plain: ASCII (the email)."""
+    sp = " " if plain else NBSP
+    m3, m2, approx = (" m3", " m2", "about") if plain else (sp + "m³", sp + "m²", "≈")
+    e, a = h["erosion"], h["accretion"]
+    trucks = abs(e["volume_m3"]) / TRUCK_M3
+    k = int(round(sig2(trucks)))                  # whole loads, 2 significant figures: 9.9 -> 10, 123 -> 120
+    t = (f"less than one dump-truck load of 10{m3}" if trucks < 0.5 else
+         f"{approx}{sp}{k:,} dump-truck load{'' if k == 1 else 's'} of 10{m3}")
+    out = {"lost": (f"Sand lost: about {fmt_num(e['volume_m3'])}{m3} over {fmt_num(e['area_m2'])}{m2} ({t})"
+                    if e["cells"] else "Sand lost: none measurable"),
+           "gained": (f"Sand gained: about {fmt_num(a['volume_m3'])}{m3} over {fmt_num(a['area_m2'])}{m2}"
+                      if a["cells"] else "Sand gained: none measurable"),
+           "lost_value": f"about {fmt_num(e['volume_m3'])}{m3}" if e["cells"] else "none measurable",
+           "lost_sub": f"over {fmt_num(e['area_m2'])}{m2}\n({t})" if e["cells"] else "",
+           "gained_value": f"about {fmt_num(a['volume_m3'])}{m3}" if a["cells"] else "none measurable",
+           "gained_sub": f"over {fmt_num(a['area_m2'])}{m2}" if a["cells"] else ""}
+
+    def m(x):
+        v = fmt_h(x)
+        return v.replace("less than ", "less than" + sp) + sp + "m"
+    drop = f"dropped by {m(h['drop_typical_m'])} typically, up to {m(h['drop_max_m'])}" if e["cells"] else None
+    rise = f"rose by {m(h['rise_typical_m'])} typically, up to {m(h['rise_max_m'])}" if a["cells"] else None
+    if verdict.startswith("Mixed") and drop and rise:
+        out["change"] = (f"Where the beach is lower: by {m(h['drop_typical_m'])} typically, up to "
+                         f"{m(h['drop_max_m'])}; where it is higher: by {m(h['rise_typical_m'])} typically, up to "
+                         f"{m(h['rise_max_m'])}.")
+    elif verdict == "Mostly accretion" and rise:
+        out["change"] = f"Where it changed, the beach {rise}."
+    elif drop and (not rise or abs(e["volume_m3"]) >= abs(a["volume_m3"])):
+        out["change"] = f"Where it changed, the beach {drop}."
+    elif rise:
+        out["change"] = f"Where it changed, the beach {rise}."
+    else:
+        out["change"] = "No part of the measured beach changed by more than the method can tell apart."
+    lod = h.get("lod_median_m")
+    out["share"] = (f"{fmt_pct(h.get('significant_share'))}{sp}% of the measured beach changed measurably"
+                    + (f"; changes smaller than about {max(1, int(round(100 * lod)))}{sp}cm cannot be told from "
+                       "noise." if lod else "."))
+    return out
+
+
+UNIFORM_RE = re.compile(r"WARNING: (\d+)% of the (\d+) compared cells moved the same way, by a median ([+-]?[\d.]+) m")
+FEW_RE = re.compile(r"NOTE: only (\d+) cell\(s\) compared")
+LOD_RE = re.compile(r"^level of detection\s*:\s*median ([\d.]+) m", re.M)
+
+
+def caution_lines(text, setup=None, turned=(), drift=None, lod=None):
+    """The caution banner's lines, in plain words (empty: no caution). text: dem_change.py's printed output (its
+    uniform-change WARNING and its 'only N cells compared' NOTE); setup: change_summary.json's setup record;
+    turned: cameras that turned in the post window but not in the pre; drift: the rebuilt pre DEM minus the
+    original (m); lod: the median level of detection (m)."""
+    out = []
+    m = UNIFORM_RE.search(text or "")
+    if m:
+        med = float(m.group(3))
+        out.append(f"Most of the beach ({m.group(1)} % of it) moved the same way, {'down' if med < 0 else 'up'} by "
+                   f"about {fmt_h(med)} m: this looks more like a water-level or camera error than sand moving; "
+                   "check before sharing.")
+    m = FEW_RE.search(text or "")
+    if m:
+        out.append(f"Only {m.group(1)} cells could be compared (fewer than {MIN_UNIFORM_CELLS}): too few to say where "
+                   "or how much the beach changed; the numbers are a rough hint only.")
+    s = setup or {}
+    if s.get("flag"):
+        out.append(f"The waves differed between the before and after days enough that wave setup alone could shift the "
+                   f"heights by about {fmt_h(s.get('c_error_25pct_m') or 0)} m, more than the method's noise: read the "
+                   "change with care.")
+    for cam in turned:
+        out.append(f"Camera {cam} changed its aim after the storm (the daily pointing check), not before: part of "
+                   "the change may be the camera's move, not the sand's.")
+    if drift is not None and lod and abs(drift) > lod:
+        out.append(f"The before-storm map, rebuilt today, differs from the one first built by {abs(drift):.2f} m "
+                   f"(more than the {lod:.2f} m level of detection): processing changed in between; read the change "
+                   "with care.")
+    return out
+
+
+def in_short_lines(h, verdict, sentence, cautions):
+    """The email's IN SHORT lines (plain ASCII): the verdict, the sand lost and gained, the typical / largest
+    lowering, the share that changed, then each caution."""
+    t = headline_texts(h, verdict, plain=True)
+    lines = [f"{verdict}. {sentence}",
+             t["lost"] + "; " + t["gained"][0].lower() + t["gained"][1:] + ".",
+             t["change"], t["share"] + (" Intertidal beach only." if t["share"].endswith(".") else "")]
+    lines += [f"CAUTION: {c}" for c in cautions]
+    return lines
+
+
+def turned_cameras(flags, pre_dates, post_dates):
+    """Cameras marked moved in the post window but not in the pre (storm_watch.do_change's rule)."""
+    return [c for c in ("c1", "c2") if sw.moved(flags or {}, c, post_dates) and not sw.moved(flags or {}, c, pre_dates)]
+
+
+def summary_record(h, text, setup=None, turned=(), drift=None):
+    """{headline, verdict, verdict_sentence, cautions, in_short} from the numbers and the change map's notes."""
+    v, sentence = verdict_of(h)
+    cautions = caution_lines(text, setup, turned, drift, h.get("lod_median_m"))
+    return {"headline": h, "verdict": v, "verdict_sentence": sentence, "cautions": cautions,
+            "in_short": in_short_lines(h, v, sentence, cautions), "texts": headline_texts(h, v)}
+
+
+# ---------------------------------------------------------------------
+# storm mode: an event folder
+# ---------------------------------------------------------------------
+
+def read_json(p):
+    try:
+        return json.loads(Path(p).read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def check_event_dir(ed):
+    if is_blind(Path(ed).name):
+        raise Refused(f"event {Path(ed).name}: the blind check's date ({BLIND}) is never read")
+
+
+def change_record(ed, part):
+    """change_<part>/change_summary.json of an event folder, checked: a map, no window on the blind date."""
+    check_event_dir(ed)
+    cs = read_json(Path(ed) / f"change_{part}" / "change_summary.json")
+    if not isinstance(cs, dict):
+        raise NothingToDraw(f"{Path(ed).name}: no change_{part}/change_summary.json")
+    if cs.get("status") != "map" or not cs.get("stem"):
+        raise NothingToDraw(f"{Path(ed).name}: no change map for {part} ({cs.get('why') or cs.get('status')})")
+    wins = [(cs.get("pre") or {}).get("window"), (cs.get("post") or {}).get("window"), cs.get("storm_dates")]
+    if any(w and window_has_blind(w[0], w[1]) for w in wins) or is_blind(cs.get("stem")):
+        raise Refused(f"{Path(ed).name} {part}: a window holds the blind check's date ({BLIND})")
+    return cs
+
+
+def change_text(cdir, cs):
+    p = Path(cdir) / "dem_change.txt"
+    try:
+        return p.read_text()
+    except OSError:
+        return "\n".join(cs.get("dem_change_notes") or [])
+
+
+def event_numbers(ed, part):
+    """storm_watch.py's call (in its own process: numbers only): the summary record of an event's change map."""
+    ed = Path(ed)
+    cs = change_record(ed, part)
+    cdir = ed / f"change_{part}"
+    stem = ed / cs["stem"]
+    diff, h = dem_change.read_grid(f"{stem}_diff.asc")
+    sig, _ = dem_change.read_grid(f"{stem}_sig.asc")
+    text = change_text(cdir, cs)
+    lod = cs.get("lod_median_m")
+    if lod is None:
+        m = LOD_RE.search(text)
+        lod = float(m.group(1)) if m else None
+    pre_w = (cs.get("pre") or {}).get("window") or []
+    post_w = (cs.get("post") or {}).get("window") or []
+    turned = turned_cameras(cs.get("pointing"), sw.drange(*pre_w) if len(pre_w) == 2 else [],
+                            sw.drange(*post_w) if len(post_w) == 2 else [])
+    rec = summary_record(headline_numbers(diff, sig, h["cellsize"], lod), text, cs.get("setup"), turned,
+                         cs.get("drift_rebuilt_minus_original_pre_m"))
+    return rec
+
+
+# ---------------------------------------------------------------------
+# grids, the profile, the beach's direction
+# ---------------------------------------------------------------------
+
+def on_grid(src, hs, hd):
+    """Grid `src` (header hs) on grid hd's cells (same cell size), NaN where it has none."""
+    out = np.full((int(hd["nrows"]), int(hd["ncols"])), np.nan)
+    cell = hd["cellsize"]
+    if abs(hs["cellsize"] - cell) > 1e-9:
+        return out
+    c0 = int(round((hd["xllcorner"] - hs["xllcorner"]) / cell))
+    r0 = int(round((hd["yllcorner"] - hs["yllcorner"]) / cell))
+    nr, nc = out.shape
+    rs0, rs1 = max(0, r0), min(src.shape[0], r0 + nr)
+    cs0, cs1 = max(0, c0), min(src.shape[1], c0 + nc)
+    if rs1 > rs0 and cs1 > cs0:
+        out[rs0 - r0:rs1 - r0, cs0 - c0:cs1 - c0] = src[rs0:rs1, cs0:cs1]
+    return out
+
+
+def cell_centres(h, shape):
+    nr, nc = shape
+    c = h["cellsize"]
+    return np.meshgrid(h["xllcorner"] + (np.arange(nc) + 0.5) * c, h["yllcorner"] + (np.arange(nr) + 0.5) * c)
+
+
+def seaward_azimuth(E, N, z, facing=None, epsg=None):
+    """The seaward direction (deg from grid north) of the compared cells: STORM_FACING (deg true, turned to grid
+    north) when set; else the minor principal axis of the cells' positions (the intertidal band is long
+    alongshore), pointing where the pre DEM falls (least-squares slope); a patch not ROUND_RATIO times longer than
+    wide: the downhill direction of a plane through it. -> (azimuth or None, how)."""
+    E, N, z = (np.asarray(a, float).ravel() for a in (E, N, z))
+    if facing is not None:
+        g = 0.0
+        if epsg is not None and E.size:
+            try:
+                g = geo_utm.grid_convergence_deg(float(np.mean(E)), float(np.mean(N)), epsg)
+            except Exception:
+                g = 0.0
+        return (float(facing) + g) % 360, "STORM_FACING"
+    ok = np.isfinite(E) & np.isfinite(N) & np.isfinite(z)
+    E, N, z = E[ok], N[ok], z[ok]
+    if E.size < 3:
+        return None, "too few cells"
+    x, y = E - E.mean(), N - N.mean()
+    w, v = np.linalg.eigh(np.cov(np.vstack([x, y])))
+    if w[1] >= ROUND_RATIO * max(w[0], 1e-12):
+        minor = v[:, 0]
+        s = x * minor[0] + y * minor[1]
+        slope = np.linalg.lstsq(np.column_stack([np.ones_like(s), s]), z, rcond=None)[0][1]
+        u = -minor if slope > 0 else minor
+        how = "principal axes"
+    else:
+        coef = np.linalg.lstsq(np.column_stack([np.ones_like(x), x, y]), z, rcond=None)[0]
+        g = np.hypot(coef[1], coef[2])
+        if g < 1e-9:
+            return None, "a flat, round patch"
+        u = -coef[1:] / g
+        how = "plane fit"
+    return float(math.degrees(math.atan2(u[0], u[1])) % 360), how
+
+
+def profile_bins(Ec, Nc, pre, post, az, cell):
+    """The typical cross-shore profile: cells compared in both, binned one cell wide along the seaward direction
+    `az` (deg); the median pre and post height of each bin with >= MIN_BIN_CELLS cells. x from the landward end."""
+    ok = np.isfinite(pre) & np.isfinite(post)
+    if az is None or ok.sum() < MIN_BIN_CELLS:
+        return {"x": [], "pre": [], "post": [], "n": []}
+    u = (math.sin(math.radians(az)), math.cos(math.radians(az)))
+    s = Ec[ok] * u[0] + Nc[ok] * u[1]
+    s = s - s.min()
+    k = np.floor(s / cell + 0.5).astype(int)      # centred on the cell rows: a grid-aligned beach puts each row in one bin
+    xs, a, b, n = [], [], [], []
+    for j in range(int(k.max()) + 1):
+        m = k == j
+        if m.sum() >= MIN_BIN_CELLS:
+            xs.append(j * cell)
+            a.append(float(np.median(pre[ok][m])))
+            b.append(float(np.median(post[ok][m])))
+            n.append(int(m.sum()))
+    return {"x": xs, "pre": a, "post": b, "n": n}
+
+
+# ---------------------------------------------------------------------
+# time and the waves
+# ---------------------------------------------------------------------
+
+def local_naive(dt, tz):
+    """A UTC datetime in the station's zone, as a naive datetime (matplotlib's axis); UTC when no zone reads."""
+    t = sw.to_zone(dt, tz) if tz else None
+    if t is None:
+        return sw.utc(dt).replace(tzinfo=None)
+    if hasattr(t, "to_pydatetime"):
+        t = t.to_pydatetime()
+    return t.replace(tzinfo=None)
+
+
+def local_stamp(dt, tz):
+    """'Tue 17 Nov 2026 08:50 EST'."""
+    t = sw.to_zone(dt, tz) if tz else None
+    if t is None:
+        return sw.utc(dt).strftime("%a %d %b %Y %H:%M UTC")
+    return t.strftime("%a %d %b %Y %H:%M ") + (t.tzname() or tz)
+
+
+def wave_series(base, cfg, h0, h1, bands):
+    """The hourly beach-equivalent wave height (storm_watch.read_observed's 'val') on [h0, h1] in local time, the
+    bands [(label, h_start, h_end)] and the peak (in the storm band, else anywhere). None when there is no value."""
+    try:
+        o = sw.read_observed(base, sw.hour_dt(h1), cfg, h_end=h1)
+    except Exception:
+        return None
+    hs = np.full(h1 - h0 + 1, np.nan)
+    k0 = h0 - o.h0
+    val = o.val
+    for k in range(hs.size):
+        j = k0 + k
+        if 0 <= j < o.n:
+            hs[k] = val[j]
+    if not np.isfinite(hs).any():
+        return None
+    tz = cfg.get("STORM_TZ")
+    t = [local_naive(sw.hour_dt(h0 + k), tz) for k in range(hs.size)]
+    peak_band = [b for b in bands if b[0] in ("Storm", "Between")]
+    pk = None
+    for lab, a, b in peak_band + [("all", h0, h1)]:
+        m = np.zeros(hs.size, bool)
+        m[max(0, a - h0):max(0, min(hs.size, b - h0 + 1))] = True
+        m &= np.isfinite(hs)
+        if m.any():
+            k = int(np.flatnonzero(m)[np.argmax(hs[m])])
+            pk = {"hs": float(hs[k]), "t": t[k], "h": h0 + k, "text": f"Peak {hs[k]:.1f} m, {t[k]:%d %b %H:%M}"}
+            break
+    return {"t": t, "hs": hs, "bands": [(lab, local_naive(sw.hour_dt(a), tz), local_naive(sw.hour_dt(b), tz))
+                                        for lab, a, b in bands],
+            "peak": pk, "tz": (to_tzname(sw.hour_dt(h1), tz))}
+
+
+def to_tzname(dt, tz):
+    t = sw.to_zone(dt, tz) if tz else None
+    return (t.tzname() if t is not None else "UTC") or tz
+
+
+def date_text(a, b):
+    """'3–9 Nov 2026' for two ISO dates."""
+    import dem_figure
+    return dem_figure.date_range_text(str(a)[:10], str(b)[:10])
+
+
+# ---------------------------------------------------------------------
+# the inputs of a page: an event's change map, or two stems
+# ---------------------------------------------------------------------
+
+def load_cfg(base):
+    """The storm watch's settings as storm_watch.py reads them (storm_watch_station.conf, then
+    storm_watch_settings.conf; the cron's for the defaults)."""
+    base = Path(base)
+    cron, _ = sw.cron_settings(base)
+    cfg, _ = sw.load_settings([base / sw.STATION_FILE, base / sw.SETTINGS_FILE], cron)
+    return cfg
+
+
+def photo_for(basemap, epsg, over):
+    """dem_aerial's photo in the grids' frame over `over`, and the page's words for it."""
+    try:
+        import dem_aerial
+        ph, why = dem_aerial.find_photo(basemap, epsg, over=over)
+    except Exception as exc:
+        ph, why = None, f"{type(exc).__name__}: {exc}"
+    if ph is None:
+        return None, ("No aerial photo on this station (python3 fetch_aerial.py fetches one); the pale grey "
+                      "shading is the beach before the storm."), why
+    rec = ph.get("rec") or {}
+    name = rec.get("short") or rec.get("name") or Path(ph["path"]).name
+    when = rec.get("flown") or rec.get("year")
+    text = (f"Photo: {name}" + (f" (flown {when})" if when and str(when) not in name else "")
+            + "; the beach has changed since it was taken.")
+    ph["credit_text"] = f"Photo credit: {rec['credit']}." if rec.get("credit") else ""
+    return ph, text, ""
+
+
+def common_inputs(diff, sig, h, pre_full, h_pre, cfg, base, basemap, rec, epsg):
+    """What both modes share: the grids on one frame, the profile, the photo."""
+    pre = on_grid(pre_full, h_pre, h) if pre_full is not None else np.full(diff.shape, np.nan)
+    ok = np.isfinite(diff)
+    Ec, Nc = cell_centres(h, diff.shape)
+    both = ok & np.isfinite(pre)
+    az, how = seaward_azimuth(Ec[both], Nc[both], pre[both], cfg.get("STORM_FACING"), epsg)
+    post = np.where(both, pre + diff, np.nan)
+    prof = profile_bins(Ec, Nc, np.where(both, pre, np.nan), post, az, h["cellsize"])
+    c = h["cellsize"]
+    over = (float(Ec[ok].min() - c / 2), float(Ec[ok].max() + c / 2), float(Nc[ok].min() - c / 2),
+            float(Nc[ok].max() + c / 2)) if ok.any() else None
+    ph, photo_text, photo_why = photo_for(basemap, epsg, over)
+    s_ok = np.isfinite(sig)
+    lim = nice_limit(sig[s_ok] if s_ok.any() else diff[ok])
+    return {"diff": diff, "sig": sig, "h": h, "pre": pre, "pre_full": pre_full, "h_pre": h_pre, "az": az,
+            "az_how": how, "profile": prof, "photo": ph, "photo_text": photo_text, "photo_why": photo_why,
+            "lim": lim, "rec": rec, "epsg": epsg, "site": sw.site_of(cfg), "station": sw.station_of(cfg),
+            "cfg": cfg, "base": Path(base)}
+
+
+def intertidal_text(cfg, pre, ok):
+    if sw.is_caco05(cfg):
+        rng = "about −0.8 to +1.0 m NAVD88 at CACO-05"
+    else:
+        z = pre[ok & np.isfinite(pre)]
+        rng = (f"about {np.percentile(z, 5):+.1f} to {np.percentile(z, 95):+.1f} m NAVD88 here".replace("-", "−")
+               if z.size else "a band of about 2 m")
+    return ("The cameras measure only the intertidal beach, between the low and high water lines "
+            f"({rng}). The dune, the bluff and the upper beach are not measured here: a GPS or drone survey is "
+            "needed for those.")
+
+
+def method_text(h):
+    lod = h.get("lod_median_m")
+    return ("How to read it: a cell is coloured only where the change is larger than the method's noise there "
+            "(95 % level of detection" + (f", about {max(1, int(round(100 * lod)))} cm here" if lod else "") + "); "
+            "the volumes add up those cells only, over the measured beach: not a sediment budget.")
+
+
+def event_inputs(ed, part, base, cfg, basemap, epsg):
+    """A page's inputs from an event folder: change_<part>/ (change_summary.json, the grids, dem_change.txt, the
+    rebuilt pre DEM), event.json for the storm's own times, the waves from BASE."""
+    ed = Path(ed)
+    cs = change_record(ed, part)
+    cdir = ed / f"change_{part}"
+    E = read_json(ed / "event.json") or {}
+    stem = ed / cs["stem"]
+    diff, h = dem_change.read_grid(f"{stem}_diff.asc")
+    sig, _ = dem_change.read_grid(f"{stem}_sig.asc")
+    rec = event_numbers(ed, part)
+    a, b = (cs.get("pre") or {}).get("window") or [None, None]
+    pa, pb = (cs.get("post") or {}).get("window") or [None, None]
+    pre_stem = cdir / f"pre_{a}_{b}"
+    if not Path(f"{pre_stem}_dem.asc").exists() and (E.get("pre") or {}).get("stem"):
+        pre_stem = ed / E["pre"]["stem"]
+    pre_full, h_pre = (None, None)
+    if Path(f"{pre_stem}_dem.asc").exists():
+        pre_full, h_pre = dem_change.read_grid(f"{pre_stem}_dem.asc")
+    inp = common_inputs(diff, sig, h, pre_full, h_pre, cfg, base, basemap, rec, epsg)
+    tz = cfg.get("STORM_TZ")
+    ob = E.get("observed") or {}
+    on, end = sw.parse_iso(ob.get("onset")), sw.parse_iso(ob.get("end"))
+    sd = cs.get("storm_dates") or E.get("storm_dates")
+    if on is not None and end is not None:
+        d1, d2 = local_naive(on, tz).date().isoformat(), local_naive(end - timedelta(hours=1), tz).date().isoformat()
+    elif sd:
+        d1, d2 = sd
+    else:
+        d1 = d2 = None
+    site = sw.site_of(cfg)
+    inp["title"] = (f"{site} after the storm of {date_text(d1, d2)}" if d1 else f"{site} after the storm")
+    inp["subtitle"] = (f"Camera survey of the intertidal beach: before ({date_text(a, b)}) and after "
+                       f"({date_text(pa, pb)})")
+    if part == "post3":
+        p1 = len((cs.get("post") or {}).get("usable") or []) or cfg.get("STORM_POST1_USABLE", 3)
+        pd = cfg.get("STORM_POST_DAYS") or 7
+        fp = E.get("first_post") or pa
+        days = sw.ddiff(sw.dadd(fp, pd - 1), pb) if fp and pb else pd - p1
+        when = "in a day or two" if days <= 1 else f"in about {days} days"
+        inp["tag"] = (f"FIRST LOOK: {sw.plural(p1, 'usable day')} after the storm; the {pd}-day map follows {when}")
+    else:
+        inp["tag"] = None
+    # the waves: the pre window's start to the post window's end; the storm from its observed onset to its end
+    inp["waves"] = None
+    if a and b and pa and pb:
+        h0, h1 = sw.date_hour0(a), sw.date_hour0(pb) + 23
+        bands = [("Before", sw.date_hour0(a), sw.date_hour0(b) + 24)]
+        if on is not None and end is not None:
+            bands.append(("Storm", sw.hour_of(on), sw.hour_of(end)))
+        elif sd:
+            bands.append(("Storm", sw.date_hour0(sd[0]), sw.date_hour0(sd[1]) + 24))
+        bands.append(("After", sw.date_hour0(pa), sw.date_hour0(pb) + 24))
+        inp["waves"] = wave_series(base, cfg, h0, h1, bands)
+    made = sw.parse_iso(cs.get("utc"))
+    tech = Path(cs["png"]).name if cs.get("png") else Path(cs["stem"]).name + ".png"
+    inp["footer"] = [intertidal_text(cfg, inp["pre"], np.isfinite(diff)), method_text(rec["headline"]),
+                     f"{sw.station_of(cfg)} storm watch, event {ed.name}, "
+                     f"{'first post-storm map' if part == 'post3' else 'post-storm map'} ({part}); change map made "
+                     + (local_stamp(made, tz) if made else "?") + f"; this page drawn {local_stamp(datetime.now(timezone.utc), tz)}. "
+                     f"Details: {tech}, change_summary.json (in change_{part}/). "
+                     + ((inp["photo"] or {}).get("credit_text") or "")]
+    inp["names"] = {"png": cdir / f"storm_summary_{part}.png", "kmz": cdir / f"storm_summary_{part}.kmz",
+                    "json": cdir / f"storm_summary_{part}.json"}
+    inp["part"] = part
+    return inp
+
+
+def stem_window(stem):
+    """(first, last) dates of a stem's _info.json: its requested window, else its first and last dates."""
+    info = read_json(f"{stem}_info.json") or {}
+    a, b = info.get("window_start"), info.get("window_end")
+    if not (a and b):
+        a, b = info.get("first_date"), info.get("last_date")
+    return (str(a)[:10], str(b)[:10]) if a and b else (None, None), info
+
+
+def standalone_inputs(pre, post, out, base, cfg, basemap, epsg, title=None):
+    """Two dem_from_contours.py stems: the change map (dem_change.compare, as they were built: not rebuilt like for
+    like) written into `out`, then the page's inputs."""
+    pre, post, out = Path(pre), Path(post), Path(out)
+    for s in (pre, post):
+        if is_blind(s.name) or is_blind(s.parent.name):
+            raise Refused(f"{s}: the blind check's date ({BLIND}) is never read")
+    wins = {}
+    for s in (pre, post):
+        if not Path(f"{s}_dem.asc").exists():
+            raise NothingToDraw(f"not found: {s}_dem.asc")
+        (a, b), info = stem_window(s)
+        if window_has_blind(a, b) or window_has_blind(info.get("first_date"), info.get("last_date")):
+            raise Refused(f"{s.name}: its window {a}..{b} holds the blind check's date ({BLIND})")
+        wins[s] = (a, b)
+    out.mkdir(parents=True, exist_ok=True)
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            res = dem_change.compare(str(pre), str(post), MIN_LOD_M, str(out), plot=True, min_count=5,
+                                     min_uniform_cells=MIN_UNIFORM_CELLS)
+    except SystemExit as exc:
+        res = None
+        buf.write(f"\n{exc}\n")
+    text = buf.getvalue()
+    (out / "dem_change.txt").write_text(text)
+    if res is None:
+        tail = [ln for ln in text.strip().splitlines() if ln.strip()][-1:] or ["?"]
+        raise NothingToDraw(f"no change map: {tail[0].strip()}")
+    stem = Path(str(res))
+    diff, h = dem_change.read_grid(f"{stem}_diff.asc")
+    sig, _ = dem_change.read_grid(f"{stem}_sig.asc")
+    m = LOD_RE.search(text)
+    lod = float(m.group(1)) if m else None
+    (a, b), (pa, pb) = wins[pre], wins[post]
+    turned = []
+    if a and pb:
+        flags = sw.pointing_flags(base, sw.drange(a, b) + sw.drange(pa, pb))
+        turned = turned_cameras(flags, sw.drange(a, b), sw.drange(pa, pb))
+    rec = summary_record(headline_numbers(diff, sig, h["cellsize"], lod), text, None, turned, None)
+    pre_full, h_pre = dem_change.read_grid(f"{pre}_dem.asc")
+    inp = common_inputs(diff, sig, h, pre_full, h_pre, cfg, base, basemap, rec, epsg)
+    site = sw.site_of(cfg)
+    inp["title"] = title or (f"{site}: how the beach changed, {date_text(a, b)} to {date_text(pa, pb)}"
+                             if a and pa else f"{site}: how the beach changed")
+    inp["subtitle"] = ("Camera survey of the intertidal beach: before (" + (date_text(a, b) if a else pre.name)
+                       + ") and after (" + (date_text(pa, pb) if pa else post.name) + ")")
+    inp["tag"] = None
+    inp["waves"] = None
+    if a and pb and a <= pb:
+        h0, h1 = sw.date_hour0(a), sw.date_hour0(pb) + 23
+        bands = [("Before", sw.date_hour0(a), sw.date_hour0(b) + 24)]
+        if sw.date_hour0(pa) > sw.date_hour0(b) + 24:
+            bands.append(("Between", sw.date_hour0(b) + 24, sw.date_hour0(pa)))
+        bands.append(("After", sw.date_hour0(pa), sw.date_hour0(pb) + 24))
+        inp["waves"] = wave_series(base, cfg, h0, h1, bands)
+    tz = cfg.get("STORM_TZ")
+    inp["footer"] = [intertidal_text(cfg, inp["pre"], np.isfinite(diff)), method_text(rec["headline"]),
+                     f"Not rebuilt like for like: {pre.name} and {post.name} are compared as they were built (their "
+                     "processing may differ; the storm watch rebuilds its pre-storm DEM from today's waterline points "
+                     f"instead). {sw.station_of(cfg)}; drawn {local_stamp(datetime.now(timezone.utc), tz)}. "
+                     f"Details: {stem.name}.png, dem_change.txt. " + ((inp["photo"] or {}).get("credit_text") or "")]
+    inp["names"] = {"png": out / "storm_summary.png", "kmz": out / "storm_summary.kmz",
+                    "json": out / "storm_summary.json"}
+    inp["part"] = None
+    return inp
+
+
+# ---------------------------------------------------------------------
+# the page
+# ---------------------------------------------------------------------
+
+def colour_scale(lim):
+    """(ListedColormap, BoundaryNorm, boundaries): classes of CLASS_STEP a side (3 to 5, round edges), red
+    (lower) to blue (higher), light to dark; no class straddles 0."""
+    from matplotlib.colors import BoundaryNorm, LinearSegmentedColormap, ListedColormap, to_hex
+    n = max(1, int(round(lim / CLASS_STEP.get(lim, lim / 5))))
+    b = np.linspace(-lim, lim, 2 * n + 1)
+
+    def arm(cols):
+        cm = LinearSegmentedColormap.from_list("arm", cols)
+        return [to_hex(cm(i / (n - 1))) for i in range(n)] if n > 1 else [cols[2]]
+    cmap = ListedColormap(arm(LOST)[::-1] + arm(GAINED))
+    return cmap, BoundaryNorm(b, cmap.N, clip=True), b
+
+
+def map_extent(h, ok, aspect):
+    """The map's extent (x0, x1, y0, y1): the compared cells with a margin, at least MIN_MAP_M, widened or
+    heightened to the panel's aspect (height / width)."""
+    Ec, Nc = cell_centres(h, ok.shape)
+    c = h["cellsize"]
+    x0, x1 = Ec[ok].min() - c / 2 - MAP_MARGIN_M, Ec[ok].max() + c / 2 + MAP_MARGIN_M
+    y0, y1 = Nc[ok].min() - c / 2 - MAP_MARGIN_M, Nc[ok].max() + c / 2 + MAP_MARGIN_M
+    w, hh = max(x1 - x0, MIN_MAP_M), max(y1 - y0, MIN_MAP_M)
+    if hh / w > aspect:
+        w = hh / aspect
+    else:
+        hh = w * aspect
+    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+    return (cx - w / 2, cx + w / 2, cy - hh / 2, cy + hh / 2)
+
+
+def wrap_px(fig, text, width_px, size, weight="normal"):
+    """`text` wrapped to `width_px` as drawn at `size` pt (measured, not guessed)."""
+    r = fig.canvas.get_renderer()
+    probe = fig.text(0, 0, "", fontsize=size, fontweight=weight)
+
+    def w(s):
+        probe.set_text(s)
+        return probe.get_window_extent(r).width
+    lines = []
+    for para in str(text).split("\n"):
+        cur = ""
+        for word in [x for x in para.split(" ") if x]:
+            cand = (cur + " " + word).strip()
+            if cur and w(cand) > width_px:
+                lines.append(cur)
+                cur = word
+            else:
+                cur = cand
+        lines.append(cur)
+    probe.remove()
+    return lines
+
+
+def edge_point(ext, cx, cy, az, inset=0.12):
+    """Where a ray from (cx, cy) toward azimuth `az` meets the extent shrunk by `inset` of its size."""
+    ux, uy = math.sin(math.radians(az)), math.cos(math.radians(az))
+    w, hh = ext[1] - ext[0], ext[3] - ext[2]
+    bx0, bx1, by0, by1 = ext[0] + inset * w, ext[1] - inset * w, ext[2] + inset * hh, ext[3] - inset * hh
+    ts = []
+    if abs(ux) > 1e-9:
+        ts += [(bx1 - cx) / ux if ux > 0 else (bx0 - cx) / ux]
+    if abs(uy) > 1e-9:
+        ts += [(by1 - cy) / uy if uy > 0 else (by0 - cy) / uy]
+    t = max(0.0, min(ts)) if ts else 0.0
+    return cx + t * ux, cy + t * uy
+
+
+def draw_page(inp, output):
+    """The page (PNG, ~1600 x 1000 px). -> {'size_px', 'map_extent', 'map_bbox_px', 'height_in'}."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.dates as mdates
+    import matplotlib.pyplot as plt
+    from matplotlib import patheffects
+    from matplotlib.cm import ScalarMappable
+    from matplotlib.colors import LinearSegmentedColormap, ListedColormap
+    from matplotlib.patches import FancyBboxPatch, Rectangle
+    import dem_aerial
+
+    rec, h, diff, sig = inp["rec"], inp["h"], inp["diff"], inp["sig"]
+    W = PAGE_W_IN
+    ok = np.isfinite(diff)
+    s_ok = np.isfinite(sig)
+    cautions = rec["cautions"]
+    texts = rec["texts"]
+    halo = [patheffects.withStroke(linewidth=3, foreground="white")]
+    with plt.rc_context({"font.size": 10, "axes.edgecolor": AXIS, "axes.labelcolor": INK2, "xtick.color": INK2,
+                         "ytick.color": INK2, "text.color": INK, "axes.linewidth": 0.8}):
+        fig = plt.figure(figsize=(W, PAGE_H_IN), dpi=DPI, facecolor="white")
+        # the heights the text needs, measured: the tag, the banner, the footer
+        ban_lines = []
+        for c in cautions:
+            wl = wrap_px(fig, c, (W - 1.2) * DPI, 11)
+            ban_lines += [("• " if i == 0 else "   ") + t for i, t in enumerate(wl)]
+        foot_lines = []
+        for p in inp["footer"]:
+            foot_lines += wrap_px(fig, p, (W - 0.7) * DPI, 8.5)
+        tag_h = 0.36 if inp.get("tag") else 0.0
+        ban_h = (0.42 + 0.215 * len(ban_lines)) if ban_lines else 0.0
+        foot_h = 0.17 * len(foot_lines) + 0.15
+        top = 1.0 + tag_h + (ban_h + 0.12 if ban_h else 0.0)          # content starts here (in from the top)
+        H = max(PAGE_H_IN, top + 8.05 + foot_h)        # the left column: map, colour bar, legend, photo words
+        fig.set_size_inches(W, H)
+
+        def box(x, t, w, hh):
+            return [x / W, 1 - (t + hh) / H, w / W, hh / H]
+
+        def text_at(x, t, s, **kw):
+            return fig.text(x / W, 1 - t / H, s, va="top", **kw)
+
+        # title, subtitle, tag
+        text_at(0.35, 0.22, inp["title"], fontsize=21, fontweight="bold", color=INK)
+        text_at(0.35, 0.66, inp["subtitle"], fontsize=12.5, color=INK2)
+        if inp.get("tag"):
+            fig.text(0.35 / W, 1 - 1.18 / H, inp["tag"], fontsize=11, fontweight="bold", color=INK, va="center",
+                     bbox=dict(boxstyle="round,pad=0.35", fc="#f2f1ed", ec=INK, lw=1.0))
+        # the caution banner
+        if ban_lines:
+            t0 = 1.0 + tag_h + 0.05
+            fig.patches.append(FancyBboxPatch(((0.3) / W, 1 - (t0 + ban_h) / H), (W - 0.6) / W, ban_h / H,
+                                              boxstyle="round,pad=0,rounding_size=0.006", transform=fig.transFigure,
+                                              fc="white", ec=CAUTION, lw=2.2, figure=fig))
+            text_at(0.5, t0 + 0.1, "CAUTION: these numbers may not mean that sand moved", fontsize=12,
+                    fontweight="bold", color=INK)
+            for i, ln in enumerate(ban_lines):
+                text_at(0.5, t0 + 0.38 + 0.215 * i, ln, fontsize=11, color=INK)
+
+        # ---- the map (left) ----
+        mx, mw = 0.35, 8.05
+        text_at(mx, top + 0.02, "Where the beach changed", fontsize=14, fontweight="bold", color=INK)
+        text_at(mx, top + 0.32, "Coloured only where the change is larger than the method's noise", fontsize=10.5,
+                color=INK2)
+        m_top, m_h = top + 0.62, 5.6
+        ax = fig.add_axes(box(mx, m_top, mw, m_h))
+        ext = map_extent(h, ok, m_h / mw) if ok.any() else (0, 1, 0, 1)
+        photo = inp["photo"]
+        mode = "photo" if photo is not None else "plain"
+        ax.set_facecolor(PLAIN_FACE)
+        c = h["cellsize"]
+        gext = (h["xllcorner"], h["xllcorner"] + diff.shape[1] * c, h["yllcorner"], h["yllcorner"] + diff.shape[0] * c)
+        if photo is not None:
+            crop, pe = dem_aerial.photo_crop(photo, ext, int(mw * DPI * 2))
+            if crop is not None:
+                washed = (0.8 * crop.astype(float) + 0.2 * 255).astype(np.uint8)
+                ax.imshow(washed, extent=pe, origin="upper", interpolation="bilinear", zorder=1)
+            else:
+                mode = "plain"
+        if mode == "plain" and inp.get("pre_full") is not None:
+            pf, hp = inp["pre_full"], inp["h_pre"]
+            fin = np.isfinite(pf)
+            if fin.any():
+                lo, hi = np.percentile(pf[fin], [2, 98])
+                cm = LinearSegmentedColormap.from_list("pre_grey", list(PRE_SHADE))
+                cp = hp["cellsize"]
+                ax.imshow(pf, origin="lower", cmap=cm, vmin=lo, vmax=max(hi, lo + 0.1), interpolation="nearest",
+                          extent=(hp["xllcorner"], hp["xllcorner"] + pf.shape[1] * cp, hp["yllcorner"],
+                                  hp["yllcorner"] + pf.shape[0] * cp), zorder=1)
+        face, alpha = NOT_SIG[mode]
+        ax.imshow(np.where(ok & ~s_ok, 1.0, np.nan), origin="lower", extent=gext, cmap=ListedColormap([face]),
+                  vmin=0, vmax=1, alpha=alpha, interpolation="nearest", zorder=2)
+        cmap, norm, bounds = colour_scale(inp["lim"])
+        ax.imshow(np.clip(sig, -inp["lim"], inp["lim"]), origin="lower", extent=gext, cmap=cmap, norm=norm,
+                  interpolation="nearest", zorder=3)
+        ax.set_xlim(ext[0], ext[1])
+        ax.set_ylim(ext[2], ext[3])
+        ax.set_aspect("equal")
+        ax.set_xticks([])
+        ax.set_yticks([])
+        if not s_ok.any():
+            ax.text(0.5, 0.5, "No cell changed by more than the method can tell apart", transform=ax.transAxes,
+                    ha="center", va="center", fontsize=12, color=INK, path_effects=halo, zorder=8)
+        span = ext[1] - ext[0]
+        L = dem_aerial.nice_length(span / 6)
+        bx, by = ext[0] + 0.05 * span, ext[2] + 0.04 * (ext[3] - ext[2])
+        ax.plot([bx, bx + L], [by, by], color=INK, lw=4, solid_capstyle="butt", zorder=8,
+                path_effects=[patheffects.withStroke(linewidth=7, foreground="white")])
+        ax.text(bx + L / 2, by + 0.015 * (ext[3] - ext[2]), f"{L:g} m", ha="center", va="bottom", fontsize=10.5,
+                fontweight="bold", color=INK, zorder=8, path_effects=halo)
+        ax.annotate("", xy=(0.06, 0.97), xytext=(0.06, 0.88), xycoords="axes fraction",
+                    arrowprops=dict(arrowstyle="-|>", color=INK, lw=1.8, mutation_scale=16), zorder=8)
+        ax.text(0.06, 0.865, "N", transform=ax.transAxes, ha="center", va="top", fontsize=12, fontweight="bold",
+                color=INK, path_effects=halo, zorder=8)
+        if inp["az"] is not None and ok.any():
+            Ec, Nc = cell_centres(h, diff.shape)
+            ox, oy = edge_point(ext, float(Ec[ok].mean()), float(Nc[ok].mean()), inp["az"])
+            col, hal = (("white", INK) if mode == "photo" else (INK2, "white"))
+            ax.text(ox, oy, "OCEAN", ha="center", va="center", fontsize=15, fontweight="bold", color=col,
+                    zorder=9, path_effects=[patheffects.withStroke(linewidth=3, foreground=hal)])
+        for s in ax.spines.values():
+            s.set_edgecolor(AXIS)
+        # under the map: the colour bar (left), the legend in words (right), the background's words
+        cb_t = m_top + m_h + 0.42
+        text_at(mx, cb_t - 0.3, "change in beach height (m)", fontsize=10.5, fontweight="bold", color=INK)
+        cb_w = 3.9
+        cax = fig.add_axes(box(mx, cb_t, cb_w, 0.2))
+        sm = ScalarMappable(norm=norm, cmap=cmap)
+        sm.set_array([])
+        cb = fig.colorbar(sm, cax=cax, orientation="horizontal", ticks=bounds)
+        cb.ax.set_xticklabels([("+" if t > 1e-9 else "") + f"{round(t, 2):g}".replace("-", "−") for t in bounds])
+        cb.outline.set_visible(False)
+        cb.ax.tick_params(labelsize=8.5, length=2)
+        text_at(mx, cb_t + 0.5, "◀ lower: sand lost", fontsize=10, color=INK)
+        text_at(mx + cb_w, cb_t + 0.5, "higher: sand gained ▶", fontsize=10, color=INK, ha="right")
+        lx = mx + 4.45
+        entries = [("lost", "Sand lost (beach lower)"), ("gained", "Sand gained (beach higher)"),
+                   ("ns", "Measured, no clear change"), ("none", "Not measured (dune, upper beach, water)")]
+        for i, (k, lab) in enumerate(entries):
+            t = m_top + m_h + 0.14 + 0.27 * i
+            sx = fig.add_axes(box(lx, t, 0.34, 0.18))
+            sx.set_xticks([])
+            sx.set_yticks([])
+            sx.set_xlim(0, 1)
+            sx.set_ylim(0, 1)
+            if k == "lost":
+                sx.add_patch(Rectangle((0, 0), 0.5, 1, fc=LOST[1], ec="none"))
+                sx.add_patch(Rectangle((0.5, 0), 0.5, 1, fc=LOST[3], ec="none"))
+            elif k == "gained":
+                sx.add_patch(Rectangle((0, 0), 0.5, 1, fc=GAINED[1], ec="none"))
+                sx.add_patch(Rectangle((0.5, 0), 0.5, 1, fc=GAINED[3], ec="none"))
+            elif k == "ns":
+                bgc = "#d8cdb4" if mode == "photo" else PRE_SHADE[1]
+                sx.add_patch(Rectangle((0, 0), 1, 1, fc=bgc, ec="none"))
+                sx.add_patch(Rectangle((0, 0), 1, 1, fc=face, alpha=alpha, ec="none"))
+            else:
+                sx.set_facecolor("white")
+            for s in sx.spines.values():
+                s.set_edgecolor(INK2 if k == "none" else AXIS)
+                s.set_linestyle("--" if k == "none" else "-")
+                s.set_linewidth(0.8)
+            text_at(lx + 0.45, t + 0.005, lab, fontsize=10.5, color=INK)
+        for i, ln in enumerate(wrap_px(fig, inp["photo_text"], mw * DPI, 9)[:2]):
+            text_at(mx, m_top + m_h + 1.28 + 0.16 * i, ln, fontsize=9, color=INK2)
+
+        # ---- the headline (top right) ----
+        rx, rw = 9.05, 6.6
+        verdict = rec["verdict"] + (" (see the caution above)" if cautions else "")
+        text_at(rx, top + 0.0, verdict, fontsize=20 if not cautions else 17, fontweight="bold", color=INK)
+        y = top + 0.45
+        for ln in wrap_px(fig, rec["verdict_sentence"], rw * DPI, 11.5):
+            text_at(rx, y, ln, fontsize=11.5, color=INK2)
+            y += 0.21
+        y += 0.12
+        tile_w = rw / 2 - 0.1
+        tile_bottom = y
+        for j, (lab, val, sub, colr) in enumerate((("Sand lost", texts["lost_value"], texts["lost_sub"], LOST[2]),
+                                                    ("Sand gained", texts["gained_value"], texts["gained_sub"],
+                                                     GAINED[2]))):
+            tx = rx + j * (tile_w + 0.2)
+            fig.patches.append(Rectangle((tx / W, 1 - (y + 0.2) / H), 0.17 / W, 0.17 / H, transform=fig.transFigure,
+                                         fc=colr, ec="none", figure=fig))
+            text_at(tx + 0.26, y + 0.0, lab, fontsize=12, fontweight="bold", color=INK2)
+            text_at(tx, y + 0.3, val, fontsize=22, fontweight="bold", color=INK)
+            yy = y + 0.78
+            for ln in wrap_px(fig, sub, tile_w * DPI, 10.5):
+                text_at(tx, yy, ln, fontsize=10.5, color=INK2)
+                yy += 0.19
+            tile_bottom = max(tile_bottom, yy)
+        y = tile_bottom + 0.14
+        for s_ in (texts["change"], texts["share"]):
+            for ln in wrap_px(fig, s_, rw * DPI, 12):
+                text_at(rx, y, ln, fontsize=12, color=INK)
+                y += 0.225
+            y += 0.08
+        head_end = max(y, top + 2.9)
+
+        # ---- the profile (middle right) ----
+        p_top = head_end + 0.05
+        text_at(rx, p_top, "The typical beach profile, before and after", fontsize=13, fontweight="bold", color=INK)
+        pr = inp["profile"]
+        p_ax_top, p_ax_h = p_top + 0.36, 1.55
+        if len(pr["x"]) >= 2:
+            pax = fig.add_axes(box(rx + 0.55, p_ax_top, rw - 0.7, p_ax_h))
+            x = np.array(pr["x"])
+            a_, b_ = np.array(pr["pre"]), np.array(pr["post"])
+            pax.fill_between(x, a_, b_, where=b_ < a_, interpolate=True, color=LOST[2], alpha=0.4, lw=0, zorder=2)
+            pax.fill_between(x, a_, b_, where=b_ > a_, interpolate=True, color=GAINED[2], alpha=0.4, lw=0, zorder=2)
+            pax.plot(x, a_, color=BEFORE_LINE, lw=2, zorder=3)
+            pax.plot(x, b_, color=INK, lw=2, zorder=4)
+            lo, hi = min(a_.min(), b_.min()), max(a_.max(), b_.max())
+            pax.set_ylim(lo - max(0.1, 0.12 * (hi - lo)), hi + max(0.15, 0.3 * (hi - lo)))
+            pax.set_xlim(x.min() - 0.5 * h["cellsize"], x.max() + 0.5 * h["cellsize"])
+            # direct labels where the two lines are farthest apart: the higher line's label above it, the
+            # other's below (one label where they are the same within a few cm)
+            k = int(np.argmax(np.abs(b_ - a_)))
+            right = k > 0.65 * (len(x) - 1)
+            ha, dx = ("right", -4) if right else ("left", 4)
+            if abs(b_[k] - a_[k]) < 0.03:
+                pax.annotate("Before and after: the same within a few cm", (x[0], max(a_[0], b_[0])),
+                             xytext=(4, 9), textcoords="offset points", ha="left", va="bottom", fontsize=10.5,
+                             fontweight="bold", color=INK, path_effects=halo, zorder=6)
+            else:
+                up = a_[k] > b_[k]
+                pax.annotate("Before", (x[k], a_[k]), xytext=(dx, 7 if up else -7), textcoords="offset points",
+                             ha=ha, va="bottom" if up else "top", fontsize=10.5, fontweight="bold", color=INK2,
+                             path_effects=halo, zorder=6)
+                pax.annotate("After", (x[k], b_[k]), xytext=(dx, -7 if up else 7), textcoords="offset points",
+                             ha=ha, va="top" if up else "bottom", fontsize=10.5, fontweight="bold", color=INK,
+                             path_effects=halo, zorder=6)
+            pax.text(0.99, 0.95, "red: lower after   blue: higher after", transform=pax.transAxes, ha="right",
+                     va="top", fontsize=9, color=INK2, path_effects=halo, zorder=6)
+            pax.grid(True, color=GRID, lw=0.6)
+            pax.set_axisbelow(True)
+            pax.tick_params(labelsize=9, length=2)
+            pax.set_ylabel("height (m, NAVD88)", fontsize=10)
+            pax.set_xlabel("distance across the beach (m)  →  toward the ocean", fontsize=10)
+            for s in ("top", "right"):
+                pax.spines[s].set_visible(False)
+        else:
+            for i, ln in enumerate(wrap_px(fig, "Too few measured cells across the beach to draw a profile.",
+                                           rw * DPI, 11.5)):
+                text_at(rx, p_ax_top + 0.3 + 0.21 * i, ln, fontsize=11.5, color=INK2)
+
+        # ---- the waves (bottom right) ----
+        w_top = p_ax_top + p_ax_h + 0.62
+        wv = inp.get("waves")
+        text_at(rx, w_top, "The waves" + (f" (near the beach, hourly; times {wv['tz']})" if wv else ""), fontsize=13,
+                fontweight="bold", color=INK)
+        w_ax_top = w_top + 0.36
+        w_ax_h = max(1.2, (H - foot_h - 0.55) - w_ax_top - 0.15)
+        if wv:
+            wax = fig.add_axes(box(rx + 0.55, w_ax_top, rw - 0.7, w_ax_h))
+            t, hs = wv["t"], wv["hs"]
+            top_y = float(np.nanmax(hs)) * 1.42 + 0.1
+            for lab, a_, b_ in wv["bands"]:
+                wax.axvspan(a_, b_, color=BAND.get(lab, "#ecebe7"), lw=0, zorder=1.5 if lab in ("Storm", "Between")
+                            else 1)
+                mid = a_ + (b_ - a_) / 2
+                wax.text(mid, top_y * 0.97, lab, ha="center", va="top", fontsize=10, fontweight="bold", color=INK2,
+                         zorder=5, clip_on=True)
+            wax.plot(t, hs, color=WAVE_LINE, lw=1.6, zorder=3)
+            pk = wv.get("peak")
+            if pk:
+                wax.plot([pk["t"]], [pk["hs"]], marker="o", ms=6, color=WAVE_LINE, mec="white", mew=1.2, zorder=4)
+                frac = (mdates.date2num(pk["t"]) - mdates.date2num(t[0])) / max(
+                    1e-9, mdates.date2num(t[-1]) - mdates.date2num(t[0]))
+                right = frac < 0.6
+                wax.annotate(pk["text"], (pk["t"], pk["hs"]), xytext=(8 if right else -8, -2),
+                             textcoords="offset points", ha="left" if right else "right", va="center", fontsize=10,
+                             fontweight="bold", color=INK, path_effects=halo, zorder=6)
+            wax.set_ylim(0, top_y)
+            wax.set_xlim(t[0], t[-1])
+            wax.xaxis.set_major_locator(mdates.AutoDateLocator(minticks=4, maxticks=8))
+            wax.xaxis.set_major_formatter(mdates.DateFormatter("%d %b"))
+            wax.grid(True, axis="y", color=GRID, lw=0.6)
+            wax.set_axisbelow(True)
+            wax.tick_params(labelsize=9, length=2)
+            wax.set_ylabel("wave height (m)", fontsize=10)
+            for s in ("top", "right"):
+                wax.spines[s].set_visible(False)
+        else:
+            msg = ("No wave record for these dates (archive/waves_marconi.csv and the buoys' files have none)."
+                   if sw.is_caco05(inp["cfg"]) else "No wave record for these dates (the station's wave files have none).")
+            for i, ln in enumerate(wrap_px(fig, msg, rw * DPI, 11.5)):
+                text_at(rx, w_ax_top + 0.3 + 0.21 * i, ln, fontsize=11.5, color=INK2)
+
+        # ---- the footer ----
+        f_top = H - foot_h + 0.02
+        fig.add_artist(plt.Line2D([0.35 / W, (W - 0.35) / W], [1 - (f_top - 0.06) / H] * 2, color=GRID, lw=1,
+                                  transform=fig.transFigure))
+        for i, ln in enumerate(foot_lines):
+            text_at(0.35, f_top + 0.17 * i, ln, fontsize=8.5, color=INK2)
+
+        fig.canvas.draw()
+        bb = ax.get_window_extent()
+        Hpx = fig.bbox.height
+        lay = {"size_px": (int(round(W * DPI)), int(round(H * DPI))), "map_extent": ext,
+               "map_bbox_px": (bb.x0, Hpx - bb.y1, bb.x1, Hpx - bb.y0), "height_in": H, "photo": mode == "photo"}
+        tmp = Path(str(output) + ".part")
+        fig.savefig(str(tmp), dpi=DPI, format="png", facecolor="white")
+        plt.close(fig)
+    os.replace(str(tmp), str(output))
+    return lay
+
+
+# ---------------------------------------------------------------------
+# the Google Earth file
+# ---------------------------------------------------------------------
+
+def legend_png(lim, title):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.cm import ScalarMappable
+    from matplotlib.patches import Rectangle
+    cmap, norm, bounds = colour_scale(lim)
+    fig = plt.figure(figsize=(2.9, 2.2), dpi=100)
+    fig.patch.set_alpha(0.88)
+    fig.text(0.05, 0.95, "\n".join(textwrap.wrap(title, 34)), fontsize=8.5, fontweight="bold", va="top", color=INK)
+    cax = fig.add_axes([0.07, 0.52, 0.86, 0.09])
+    sm = ScalarMappable(norm=norm, cmap=cmap)
+    sm.set_array([])
+    cb = fig.colorbar(sm, cax=cax, orientation="horizontal", ticks=[-lim, 0, lim])
+    cb.ax.set_xticklabels([f"−{lim:g}", "0", f"+{lim:g}"])
+    cb.ax.tick_params(labelsize=8)
+    fig.text(0.07, 0.66, "change in beach height (m)", fontsize=8, color=INK2)
+    for i, (fc, lab) in enumerate(((LOST[2], "sand lost (lower)"), (GAINED[2], "sand gained (higher)"),
+                                   (NOT_SIG["photo"][0], "measured, no clear change"))):
+        y = 0.27 - 0.1 * i
+        fig.patches.append(Rectangle((0.07, y), 0.06, 0.07, transform=fig.transFigure, fc=fc, ec=AXIS, figure=fig))
+        fig.text(0.16, y + 0.035, lab, fontsize=8, va="center", color=INK)
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=100, facecolor=fig.get_facecolor())
+    plt.close(fig)
+    return buf.getvalue()
+
+
+def write_kmz(inp, output):
+    """The significant-change map for Google Earth: a see-through PNG ground overlay placed with gx:LatLonQuad (its
+    four UTM corners in latitude/longitude, geo_utm.py), the legend as a screen overlay; dem_aerial.write_kmz's
+    conventions (doc.kml first, written whole or not at all). -> {'quad', 'corners_utm', 'bytes'}."""
+    from PIL import Image
+    diff, sig, h, lim = inp["diff"], inp["sig"], inp["h"], inp["lim"]
+    epsg = inp["epsg"]
+    ok = np.isfinite(diff)
+    s_ok = np.isfinite(sig)
+    if not ok.any():
+        raise ValueError("no compared cells")
+    rows, cols = np.flatnonzero(ok.any(axis=1)), np.flatnonzero(ok.any(axis=0))
+    r0, r1, c0, c1 = rows[0], rows[-1] + 1, cols[0], cols[-1] + 1
+    cmap, norm, _ = colour_scale(lim)
+    sub, sok, dok = sig[r0:r1, c0:c1], s_ok[r0:r1, c0:c1], ok[r0:r1, c0:c1]
+    rgba = (cmap(norm(np.clip(np.where(sok, sub, 0.0), -lim, lim))) * 255).astype(np.uint8)
+    rgba[..., 3] = np.where(sok, 235, 0)
+    ns = dok & ~sok
+    rgba[ns] = (236, 235, 232, 120)
+    rgba = np.flipud(rgba)
+    rgba = np.repeat(np.repeat(rgba, KMZ_UPSAMPLE, axis=0), KMZ_UPSAMPLE, axis=1)
+    buf = io.BytesIO()
+    Image.fromarray(rgba, "RGBA").save(buf, "PNG", optimize=True)
+    c = h["cellsize"]
+    x0, x1 = h["xllcorner"] + c0 * c, h["xllcorner"] + c1 * c
+    y0, y1 = h["yllcorner"] + r0 * c, h["yllcorner"] + r1 * c
+    cE, cN = np.array([x0, x1, x1, x0]), np.array([y0, y0, y1, y1])        # LL, LR, UR, UL
+    lon, lat = geo_utm.utm_to_lonlat(cE, cN, epsg)
+    lon, lat = np.atleast_1d(lon), np.atleast_1d(lat)
+    quad = " ".join(f"{a:.8f},{b:.8f}" for a, b in zip(lon, lat))
+    rec = inp["rec"]
+    t = rec["texts"]
+    esc = html.escape
+    name = inp["title"]
+    desc = (f"<b>{esc(name)}</b><br/>{esc(rec['verdict'])}: {esc(rec['verdict_sentence'])}<br/>"
+            f"{esc(t['lost'])}<br/>{esc(t['gained'])}<br/>{esc(t['change'])}<br/>{esc(t['share'])}<br/>"
+            + "".join(f"<b>Caution:</b> {esc(x)}<br/>" for x in rec["cautions"])
+            + f"Red: sand lost (beach lower); blue: sand gained (higher); darker = more (scale ±{lim:g} m); light "
+              "grey: measured, no clear change; clear: not measured (dune, upper beach, water). Intertidal beach "
+              f"only.<br/>Frame: {esc(station_env.frame_label(epsg))}; {esc(geo_utm.DATUM_NOTE)}. Google Earth's "
+              "own imagery is of its own date: the beach has changed since.")
+    kml = ('<?xml version="1.0" encoding="UTF-8"?>\n'
+           '<kml xmlns="http://www.opengis.net/kml/2.2" xmlns:gx="http://www.google.com/kml/ext/2.2">\n'
+           f"<Document><name>{esc(name)}</name><open>1</open><description><![CDATA[{desc}]]></description>\n"
+           f"<GroundOverlay><name>Beach change (m)</name><color>ffffffff</color><drawOrder>1</drawOrder>"
+           f"<Icon><href>change.png</href></Icon><altitudeMode>clampToGround</altitudeMode>"
+           f"<gx:LatLonQuad><coordinates>{quad}</coordinates></gx:LatLonQuad></GroundOverlay>\n"
+           f"<ScreenOverlay><name>Legend</name><Icon><href>legend.png</href></Icon>"
+           f'<overlayXY x="0" y="0" xunits="fraction" yunits="fraction"/>'
+           f'<screenXY x="0.01" y="0.06" xunits="fraction" yunits="fraction"/>'
+           f'<size x="0" y="0" xunits="pixels" yunits="pixels"/></ScreenOverlay>\n'
+           "</Document></kml>\n")
+    tmp = Path(str(output) + ".part")
+    with zipfile.ZipFile(str(tmp), "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("doc.kml", kml)                       # first: Google Earth opens the first .kml
+        z.writestr("change.png", buf.getvalue())
+        z.writestr("legend.png", legend_png(lim, name))
+    os.replace(str(tmp), str(output))
+    return {"quad": list(zip(lon, lat)), "corners_utm": list(zip(cE, cN)), "bytes": Path(output).stat().st_size}
+
+
+# ---------------------------------------------------------------------
+# drawing a set of inputs, the CLI
+# ---------------------------------------------------------------------
+
+def draw_all(inp):
+    """The page, the KMZ and the .json of one set of inputs. -> (exit code, lines to print)."""
+    names = inp["names"]
+    out, rc = [], 0
+    for p in names.values():
+        with contextlib.suppress(OSError):
+            Path(str(p) + ".part").unlink()
+    lay = None
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        try:
+            lay = draw_page(inp, names["png"])
+            out.append(f"wrote {names['png']}  ({lay['size_px'][0]} x {lay['size_px'][1]} px, "
+                       f"{Path(names['png']).stat().st_size / 1e6:.2f} MB; "
+                       + ("over the aerial photo" if lay["photo"] else "no aerial photo") + ")")
+        except Exception as exc:
+            import traceback
+            traceback.print_exc(file=sys.stdout)
+            out.append(f"page not drawn ({type(exc).__name__}: {exc})")
+            rc = 1
+        try:
+            k = write_kmz(inp, names["kmz"])
+            out.append(f"wrote {names['kmz']}  ({k['bytes'] / 1e6:.2f} MB; open in Google Earth)")
+        except Exception as exc:
+            import traceback
+            traceback.print_exc(file=sys.stdout)
+            out.append(f"Google Earth file not written ({type(exc).__name__}: {exc})")
+            rc = 1
+    rec = inp["rec"]
+    js = {"part": inp.get("part"), "title": inp["title"], "verdict": rec["verdict"],
+          "verdict_sentence": rec["verdict_sentence"], "headline": rec["headline"], "cautions": rec["cautions"],
+          "in_short": rec["in_short"], "colour_limit_m": inp["lim"], "seaward_deg": inp["az"],
+          "seaward_from": inp["az_how"], "photo": inp["photo_text"] if inp["photo"] is not None else None,
+          "png": Path(names["png"]).name if Path(names["png"]).exists() else None,
+          "kmz": Path(names["kmz"]).name if Path(names["kmz"]).exists() else None,
+          "drawn_utc": sw.iso_z(datetime.now(timezone.utc))}
+    t = Path(str(names["json"]) + ".part")
+    t.write_text(json.dumps(js, indent=1, default=str) + "\n")
+    os.replace(str(t), str(names["json"]))
+    out.append(f"{rec['verdict']}: " + "; ".join(rec["in_short"][1:3]))
+    for c in rec["cautions"]:
+        out.append(f"caution: {c}")
+    return rc, out
+
+
+def say(lines):
+    for ln in lines:
+        print(ln.replace("ERROR", "error").replace("WARNING", "warning"))
+
+
+def event_parts(ed):
+    """The parts of an event folder with a change map: [(part, change_summary)]."""
+    out = []
+    for part in ("post3", "post7"):
+        cs = read_json(Path(ed) / f"change_{part}" / "change_summary.json")
+        if isinstance(cs, dict) and cs.get("status") == "map" and cs.get("stem"):
+            out.append((part, cs))
+    return out
+
+
+def events_root(base):
+    return Path(base) / "archive/storm_watch/events"
+
+
+def list_events(base):
+    root = events_root(base)
+    rows = []
+    if root.is_dir():
+        for ed in sorted(p for p in root.iterdir() if p.is_dir()):
+            if is_blind(ed.name):
+                continue
+            parts = event_parts(ed)
+            if parts:
+                rows.append(f"{ed.name}: " + ", ".join(
+                    f"{p} ({'page drawn' if (ed / f'change_{p}' / f'storm_summary_{p}.png').exists() else 'no page yet'})"
+                    for p, _ in parts))
+    print("\n".join(rows) if rows else f"no event with a change map in {root}")
+    return 0
+
+
+def redraw_event(ed, parts, base, cfg, basemap, epsg):
+    rc = 0
+    if not parts:
+        raise NothingToDraw(f"{Path(ed).name}: no change map (change_post3/ or change_post7/)")
+    for part in parts:
+        inp = event_inputs(ed, part, base, cfg, basemap, epsg)
+        r, lines = draw_all(inp)
+        say([f"{Path(ed).name} {part}:"] + ["  " + ln for ln in lines])
+        rc = max(rc, r)
+    return rc
+
+
+def forbidden_out(out, base, stems):
+    """Why --out may not be used (the DEMs' own folders, archive/dems*), or None."""
+    o = Path(out).resolve()
+    for d in (Path(base).resolve() / "archive/dems", Path(base).resolve() / "archive/dems_model"):
+        if o == d or d in o.parents:
+            return f"--out {out}: never inside {d} (the DEM archive)"
+    for s in stems:
+        if o == Path(s).resolve().parent:
+            return f"--out {out}: never next to the DEMs ({Path(s).name})"
+    return None
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[1],
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--base", default=str(HERE), help="the station folder (default: this script's)")
+    ap.add_argument("--pre", help="the BEFORE DEM: a dem_from_contours.py stem (without _dem.asc)")
+    ap.add_argument("--post", help="the AFTER DEM: a dem_from_contours.py stem")
+    ap.add_argument("--out", help="with --pre/--post: the output folder (default "
+                                  "BASE/archive/storm_summary/<pre>_to_<post>/)")
+    ap.add_argument("--title", help="with --pre/--post: the page's title")
+    ap.add_argument("--event", help="an event of the storm watch: redraw its page(s) from its folder")
+    ap.add_argument("--event-dir", help="an event folder (storm_watch.py's own call)")
+    ap.add_argument("--part", choices=("post3", "post7"), help="with --event / --event-dir: one part only")
+    ap.add_argument("--list", action="store_true", help="the events with change maps")
+    ap.add_argument("--basemap", help="the aerial photo's folder (default BASE/basemap)")
+    args = ap.parse_args(argv)
+    base = Path(args.base).resolve()
+    basemap = Path(args.basemap) if args.basemap else base / "basemap"
+    modes = [bool(args.pre or args.post), bool(args.event), bool(args.event_dir), args.list]
+    if sum(modes) != 1 or (modes[0] and not (args.pre and args.post)):
+        print("give --pre and --post, or --event, --event-dir or --list (one of them)")
+        return 2
+    if args.list:
+        return list_events(base)
+    try:
+        epsg = station_env.geotiff_epsg()
+        cfg = load_cfg(base)
+        if args.event or args.event_dir:
+            if args.event and (is_blind(args.event) or "/" in args.event or args.event.startswith(".")):
+                raise Refused(f"--event {args.event}: not an event id this script reads")
+            ed = Path(args.event_dir) if args.event_dir else events_root(base) / args.event
+            check_event_dir(ed)
+            if not ed.is_dir():
+                raise NothingToDraw(f"no event folder {ed}")
+            parts = [args.part] if args.part else [p for p, _ in event_parts(ed)]
+            return redraw_event(ed, parts, base, cfg, basemap, epsg)
+        pre, post = Path(args.pre), Path(args.post)
+        for s in (pre, post):
+            if is_blind(s.name) or is_blind(s.parent.name):
+                raise Refused(f"{s}: the blind check's date ({BLIND}) is never read")
+        out = Path(args.out) if args.out else base / "archive/storm_summary" / f"{pre.name}_to_{post.name}"
+        why = forbidden_out(out, base, (pre, post))
+        if why:
+            raise Refused(why)
+        inp = standalone_inputs(pre, post, out, base, cfg, basemap, epsg, args.title)
+        rc, lines = draw_all(inp)
+        say(lines)
+        return rc
+    except Refused as exc:
+        print(f"refused: {exc}")
+        return 2
+    except NothingToDraw as exc:
+        print(f"nothing drawn: {exc}")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

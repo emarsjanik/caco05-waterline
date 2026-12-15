@@ -66,6 +66,13 @@ WHAT (docs/VALIDATION.md 2.10):
       plan; a drawing failure (a NOTE, the event still closes); no waterline frame without the ground rows; a reset
       product's frames withdrawn; none in alerts mode or a dry run. --check-settings: STORM_PRE_DAYS /
       STORM_POST_DAYS refused outside 1..30, the window cross-checks as warnings.
+  T18 the storm summary page (storm_summary.py, the real script on the fake builder's grids): after each change map,
+      its page and KMZ in change_<part>/, recorded in the change record with the headline numbers (equal to the
+      change map's) and the verdict; the report email attaches the page FIRST (then the technical maps, the KMZ
+      last; under MAX_ATTACH the page keeps its place) and opens with an "IN SHORT:" paragraph, the rest of the body
+      as before; the summary run is given SUMMARY_TIMEOUT_S. A stand-in that exits 1, and one that hangs past the
+      timeout: a NOTE in the run line and the event's log.txt (never ERROR or WARNING), the event goes on, the email
+      still goes with the technical map and its IN SHORT. (Alerts mode makes none: T15.)
   T16 storm_watch.sh: --install-cron / --remove-cron refused on a setup-managed NUC (~/stationTools/
       crontab_new_station.txt, a temporary HOME); waterline_station.conf checked, sourced, its exports reach python.
 
@@ -198,7 +205,8 @@ def storm_hours(start, n_days, storm_at=None, storm_hs=(2.0, 2.6, 3.0, 3.2, 3.1,
 
 def fake_runner_factory(calls=None, dem_rc=0):
     """A stand-in for every subprocess: dem_from_contours.py writes a 20 x 20 ramp DEM (adequate) and its
-    info.json; dem_change.py a uniform -0.2 m change; dem_map / asc_to_geotiff / fetch_buoy_waves do nothing."""
+    info.json; dem_change.py a uniform -0.2 m change; storm_summary.py a stand-in page and KMZ (T18 runs the real
+    one); dem_map / asc_to_geotiff / fetch_buoy_waves do nothing."""
     calls = calls if calls is not None else []
 
     def run(argv, log_path=None):
@@ -228,6 +236,12 @@ def fake_runner_factory(calls=None, dem_rc=0):
             return 0, "level of detection      : median 0.120 m (95%, floor 0.05 m)\n"
         if script == "fetch_buoy_waves.py":
             return 1, "offline\n"
+        if script == "storm_summary.py":
+            part = argv[argv.index("--part") + 1]
+            c = Path(argv[argv.index("--event-dir") + 1]) / f"change_{part}"
+            (c / f"storm_summary_{part}.png").write_bytes(b"\x89PNG stand-in")
+            (c / f"storm_summary_{part}.kmz").write_bytes(b"PK stand-in")
+            return 0, "stand-in page\n"
         return 0, ""
     run.calls = calls
     return run
@@ -1350,6 +1364,12 @@ def t8():
             js = json.loads((ed / "change_post3/change_summary.json").read_text())
             check(js["rebuilt"] and js["storm_dates"] == ["2026-11-10", "2026-11-11"] and js["lod_median_m"]
                   and js["pre"]["window"] == ["2026-11-03", "2026-11-09"], "change_summary.json: rebuilt pre, storm dates, LoD")
+            sm = c3.get("summary") or {}
+            check(c3.get("summary_png") == "change_post3/storm_summary_post3.png" and (ed / c3["summary_png"]).exists()
+                  and (ed / c3.get("summary_kmz", "x")).exists() and sm.get("verdict") == "Mostly erosion"
+                  and sm["headline"]["erosion"] == c3["erosion"] and sm["headline"]["net_m3"] == c3["net_m3"],
+                  f"the storm summary page (the real storm_summary.py) of the planted cut: drawn, 'Mostly erosion', the "
+                  f"same sums ({sm.get('verdict')})")
         else:
             check(False, f"change post3 made a map ({c3.get('why')})")
         c7 = E["change"]["post7"]
@@ -1452,6 +1472,136 @@ def t8_frames(base, E, ed, spec):
           == sw.part_title(E, "post3", *w3, sw.CACO05["STORM_SITE"], sw.load_settings(None, sw.cron_settings(base)[0])[0]),
           "at the default settings the wordings are as before: 'first look (3 usable days)', 'the cron's 7-day DEM "
           "options', 'the 3-day DEM ... the 7-day one', 'POST-storm DEM (first 3 usable days)'")
+
+
+def t18():
+    print("T18 the storm summary page: attached first, IN SHORT, a crash or a hang is a NOTE")
+    t_start = time.time()
+    start = datetime(2026, 10, 20, tzinfo=UTC)
+    gi = simple_ground(days_of("2026-10-20", "2026-11-30"))
+    storm = datetime(2026, 11, 14, 3, tzinfo=UTC)
+
+    def summary_runner(timeouts):
+        """The fake builder, the technical map's PNG written as dem_change.py writes it, and the summary script
+        (storm_watch.SUMMARY_SCRIPT, real or a stand-in) run for real with the timeout it is given."""
+        fake = fake_runner_factory()
+
+        def run(argv, log_path=None, timeout=None):
+            if argv[1] == str(sw.SUMMARY_SCRIPT):
+                timeouts.append(timeout)
+                return sw.subprocess_runner(argv, log_path, timeout=timeout)
+            rc, out = fake(argv, log_path)
+            if Path(argv[1]).name == "dem_change.py":
+                A, B = argv[argv.index("--a") + 1], argv[argv.index("--b") + 1]
+                o = Path(argv[argv.index("--output-dir") + 1])
+                (o / ("change_" + Path(A).name.replace("dem_", "") + "_to_" + Path(B).name.replace("dem_", "")
+                      + ".png")).write_bytes(b"\x89PNG technical map")
+            return rc, out
+        run.calls = fake.calls
+        return run
+
+    def scenario(tmp, last_day, script=None, timeout_s=None):
+        base = make_base(tmp, "summary")
+        write_marconi(base / "archive/waves_marconi.csv",
+                      [(e, h, "blend", 1, 60, 9) for e, h in storm_hours(start, 45, storm_at=storm)])
+        timeouts, sent, lines, took = [], {}, {}, {}
+        runner = summary_runner(timeouts)
+        keep = (sw.SUMMARY_SCRIPT, sw.SUMMARY_TIMEOUT_S)
+        try:
+            if script is not None:
+                sw.SUMMARY_SCRIPT = script
+            if timeout_s is not None:
+                sw.SUMMARY_TIMEOUT_S = timeout_s
+            for d in ["2026-11-12"] + days_of("2026-11-15", last_day):
+                t0 = time.time()
+                ev, ctx, line = run_day(base, d, gi, runner=runner, email=True,
+                                        mailer=lambda s_, t_, b_, a_: sent.setdefault(
+                                            s_, (b_, [Path(x).name for x in a_])) and 0)
+                lines[d], took[d] = line, time.time() - t0
+        finally:
+            sw.SUMMARY_SCRIPT, sw.SUMMARY_TIMEOUT_S = keep
+        E = ev["2026-11-14_obs"]
+        ed = base / "archive/storm_watch/events" / E["id"]
+        by_kind = {}
+        for subj, v in sent.items():
+            for k in ("first look", "-day map"):
+                if k in subj:
+                    by_kind["report_post3" if k == "first look" else "report_post7"] = v
+        return base, ed, E, ctx, by_kind, lines, took, timeouts
+
+    # the real page
+    with tempfile.TemporaryDirectory() as tmp:
+        base, ed, E, ctx, rep_, lines, took, timeouts = scenario(tmp, "2026-11-25")
+        c3, c7 = E["change"].get("post3") or {}, E["change"].get("post7") or {}
+        js = json.loads((ed / "change_post3/change_summary.json").read_text())
+        check(c3.get("summary_png") == "change_post3/storm_summary_post3.png"
+              and c3.get("summary_kmz") == "change_post3/storm_summary_post3.kmz"
+              and c7.get("summary_png") == "change_post7/storm_summary_post7.png"
+              and (ed / c3["summary_png"]).stat().st_size > 50000 and (ed / c7["summary_kmz"]).exists(),
+              f"after each change map: the page and the KMZ in change_<part>/, recorded relative to the event folder "
+              f"({c3.get('summary_png')}, {c7.get('summary_png')})")
+        sm = c3.get("summary") or {}
+        check(sm.get("verdict") == "Mostly erosion" and sm["headline"]["erosion"] == js["erosion"]
+              and sm["headline"]["accretion"] == js["accretion"] and sm["headline"]["net_m3"] == js["net_m3"]
+              and sm["in_short"][0].startswith("Mostly erosion. "),
+              f"the change record keeps the headline numbers (the change map's own) and the verdict ({sm.get('verdict')})")
+        b3, a3 = rep_.get("report_post3", ("", []))
+        b7, a7 = rep_.get("report_post7", ("", []))
+        tech = Path(js["png"]).name if js.get("png") else "?"
+        check(a3[:2] == ["storm_summary_post3.png", tech] and a3[-1] == "storm_summary_post3.kmz"
+              and a7[0] == "storm_summary_post7.png" and a7[-1] == "storm_summary_post7.kmz",
+              f"the report emails attach the summary page FIRST, then the technical map(s), the KMZ last ({a3})")
+        head = b3.split("\n")
+        check(head[0] == "IN SHORT:" and head[1].startswith("  Mostly erosion. ") and head[2].startswith("  Sand lost: about ")
+              and any(ln.startswith("  The one-page summary for anyone is attached first (storm_summary_post3.png)")
+                      for ln in head[:9])
+              and "\n\nSTORM:\n" in b3 and b3.index("IN SHORT:") < b3.index("STORM:") < b3.index("CHANGE (post minus pre")
+              and "not a sediment budget" in b3 and "intertidal" in b3,
+              "the body opens with IN SHORT: (verdict, sand lost/gained, lowering, share) and the rest follows as before")
+        check(timeouts and all(t == sw.SUMMARY_TIMEOUT_S == 300 for t in timeouts) and len(timeouts) == 2,
+              f"the summary runs once per change map, with the {sw.SUMMARY_TIMEOUT_S} s timeout ({timeouts})")
+        log = (ed / "log.txt").read_text()
+        check("storm summary post3: storm_summary_post3.png, storm_summary_post3.kmz" in log
+              and "NOTE: " + E["id"] + ": storm summary" not in log and not any("storm summary" in ln for ln in lines.values()),
+              "no NOTE when it is drawn; the event's log names the files")
+        st = json.loads((base / "archive/storm_watch/state.json").read_text())
+        m = next(x for x in st["events"][0]["emails"] if x["kind"] == "report_post3")
+        keep = sw.MAX_ATTACH
+        try:
+            sw.MAX_ATTACH = (ed / c3["summary_png"]).stat().st_size + 5
+            subj, body, att = sw.compose(ctx, st, st["events"][0], m)
+        finally:
+            sw.MAX_ATTACH = keep
+        check([p.name for p in att] == ["storm_summary_post3.png"] and "Not attached (over 10 MB in all): " in body
+              and "storm_summary_post3.kmz" in body.split("Not attached")[1],
+              "under MAX_ATTACH the summary page keeps its place; the technical map and the KMZ are named as not attached")
+    # a summary that fails, and one that hangs: a NOTE, and the event goes on
+    for what, code, tmo in (("exits 1", "import sys\nprint('Traceback (most recent call last):\\n  boom')\nsys.exit(1)\n",
+                             None),
+                            ("hangs", "import time\ntime.sleep(60)\n", 2)):
+        with tempfile.TemporaryDirectory() as tmp:
+            stand = Path(tmp) / "stand_in_summary.py"
+            stand.write_text(code)
+            base, ed, E, ctx, rep_, lines, took, timeouts = scenario(tmp, "2026-11-20", script=stand, timeout_s=tmo)
+            c3 = E["change"].get("post3") or {}
+            b3, a3 = rep_.get("report_post3", ("", []))
+            note = [ln for ln in lines.values() if "storm summary of post3" in ln]
+            log = (ed / "log.txt").read_text()
+            why = "stopped after 2 s" if tmo else "storm_summary.py exit 1"
+            check(c3.get("status") == "map" and "summary_png" not in c3 and len(note) == 1
+                  and f"storm_summary_post3.png, storm_summary_post3.kmz not written ({why}; see log.txt)" in note[0]
+                  and f"NOTE: {E['id']}: storm summary of post3" in log
+                  and not any("ERROR" in ln or "WARNING" in ln for ln in lines.values()),
+                  f"a summary that {what}: a NOTE in the run line and the event's log.txt, no ERROR or WARNING")
+            check(a3 and not any(n.startswith("storm_summary") for n in a3) and any(n.startswith("change_") for n in a3)
+                  and b3.startswith("IN SHORT:\n  Mostly erosion. ") and "attached first" not in b3.split("STORM:")[0]
+                  and E["status"] in ("post", "closed"),
+                  f"... the event goes on: the report still goes, with the technical map and its IN SHORT ({a3})")
+            if tmo:
+                d_rep = next(d for d, ln in lines.items() if "storm summary of post3" in ln)
+                check(took[d_rep] < 30 and not list((ed / "change_post3").glob("*.part")),
+                      f"... the hang is stopped after the timeout: that run took {took[d_rep]:.1f} s")
+    print(f"  ({time.time() - t_start:.1f} s)")
 
 
 def evdir_file(base, E, kind):
@@ -3028,11 +3178,12 @@ def t15():
         check(any("72 h after the storm's end" in h for h in E["history"]) and E["pre"]["status"] == "planned"
               and E["post3"] is None and E["post7"] is None and not E["change"] and E.get("mode") == "alerts",
               "... closed by the clock: no pre, post or change step ran")
-        check(not any(Path(a[1]).name in ("dem_from_contours.py", "dem_change.py", "dem_map.py", "asc_to_geotiff.py")
-                      for a in runner.calls)
+        check(not any(Path(a[1]).name in ("dem_from_contours.py", "dem_change.py", "dem_map.py", "asc_to_geotiff.py",
+                                          "storm_summary.py") for a in runner.calls)
               and not (base / "archive/storm_watch/work").exists()
               and json.loads((base / "archive/storm_watch/state.json").read_text()).get("ground_cache") is None,
-              "no DEM, map or change call; the ground file is never read (no working copy, no ground cache)")
+              "no DEM, map, change or storm summary call; the ground file is never read (no working copy, no ground "
+              "cache)")
         rows = events_rows(base)
         check(len(rows) == 1 and rows[0]["event"] == "2026-11-14_obs" and rows[0]["closed_reason"] == "complete"
               and rows[0]["storm_end_utc"] == "2026-11-15T06:00:00Z" and rows[0]["mode"] == "alerts"
@@ -3313,7 +3464,7 @@ def main():
         real_captures(sys.argv[sys.argv.index("--real-captures") + 1])
     else:
         os.environ.setdefault("MPLCONFIGDIR", tempfile.mkdtemp(prefix="mpl_storm_watch_"))
-        for t in (t1, t2, t3, t4, t5, t6, t7, t8, t9, t9b, t10, t11, t12, t13, t14, t15, t16, t17):
+        for t in (t1, t2, t3, t4, t5, t6, t7, t8, t9, t9b, t10, t11, t12, t13, t14, t15, t16, t17, t18):
             t()
     if FAILED:
         print(f"{len(FAILED)} storm watch check(s) FAILED:")
