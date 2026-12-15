@@ -70,7 +70,8 @@ WHAT (docs/VALIDATION.md 2.10):
       its page and KMZ in change_<part>/, recorded in the change record with the headline numbers (equal to the
       change map's) and the verdict; the report email attaches the page FIRST (then the technical map and both DEM
       maps, all kept, the KMZ last; under MAX_ATTACH the page keeps its place) and opens with an "IN SHORT:"
-      paragraph, the rest of the body as before; the summary run is given SUMMARY_TIMEOUT_S and the run's
+      paragraph (in m3 per meter of beach first, the totals in parentheses), the rest of the body as before (its
+      CHANGE lines with the m3/m beside each m3); the summary run is given SUMMARY_TIMEOUT_S and the run's
       --settings FILE. A stand-in that exits 1, and one that hangs past the timeout (after writing a .part, which is
       removed): a NOTE in the run line and the event's log.txt (never ERROR or WARNING), the event goes on, the email
       still goes with the technical map and its IN SHORT. (Alerts mode makes none: T15. T8: the post7 page carries
@@ -1585,6 +1586,17 @@ def t18():
               and "\n\nSTORM:\n" in b3 and b3.index("IN SHORT:") < b3.index("STORM:") < b3.index("CHANGE (post minus pre")
               and "not a sediment budget" in b3 and "intertidal" in b3,
               "the body opens with IN SHORT: (verdict, sand lost/gained, lowering, share) and the rest follows as before")
+        hl = sm["headline"]
+        chg = b3.split("CHANGE (post minus pre")[1].split("\n\n")[0].split("\n")
+        ero = [ln for ln in chg if ln.startswith("  significant erosion: ")]
+        check(head[2].startswith("  Sand lost: about 8 m3/m (cubic meters per meter of beach; 320 m3 in all over 1,600 m2")
+              and "Net: -8 m3/m (sand lost), along 40 m of measured beach." in head[2]
+              and hl["length_m"] == 40.0 and abs(hl["erosion_m3_per_m"] * hl["length_m"] - 320.0) < 0.06
+              and ero and ero[0].endswith(f"{c3['erosion']['volume_m3']:+.1f} m3, -8.00 m3/m")
+              and any(ln.startswith("  net over the significant cells: ") and ln.endswith(", -8.00 m3/m") for ln in chg)
+              and any(ln.startswith("  m3/m: per meter of beach, over the 40 m of beach measured") for ln in chg),
+              f"... IN SHORT in m3/m first (the totals in parentheses), and the CHANGE lines' m3 with their m3/m beside "
+              f"({head[2][:60]} / {ero[:1]})")
         check(timeouts and all(t == sw.SUMMARY_TIMEOUT_S == 300 for t in timeouts) and len(timeouts) == 2,
               f"the summary runs once per change map, with the {sw.SUMMARY_TIMEOUT_S} s timeout ({timeouts})")
         log = (ed / "log.txt").read_text()

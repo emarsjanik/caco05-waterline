@@ -124,7 +124,8 @@ failure is a NOTE in the event's log.txt and never stops the event. Alerts mode:
 
 THE STORM SUMMARY PAGE (storm_summary.py). After each change map, "What the storm did to the beach" in plain words
 for anyone (a beach manager, the public, a phone): the map of only where the beach measurably changed (red lower,
-blue higher) over the aerial photo, the sand lost and gained, the typical lowering, the share that changed, a
+blue higher) over the aerial photo, the sand lost and gained (m3 per meter of beach, and in all: the report's
+CHANGE lines carry the m3/m too), the typical lowering, the share that changed, a
 verdict, the typical cross-shore profile before and after, the storm's waves, and a CAUTION banner when the numbers
 may not mean sand moved; and the same map for Google Earth. Drawn by storm_summary.py in a subprocess (with this
 run's --settings FILE when given; a crash or a hang past 300 s is a NOTE in the event's log.txt and never stops the
@@ -400,6 +401,14 @@ def compass(deg):
 
 def fnum(x, fmt="%.2f"):
     return "?" if x is None or (isinstance(x, float) and not np.isfinite(x)) else fmt % x
+
+
+def sig3(x):
+    """x signed, to 3 significant figures, never in powers of ten: +2.44, -0.0107, +12.3, +1234."""
+    x = float(x)
+    if x == 0 or not np.isfinite(x):
+        return "+0.00"
+    return f"{x:+.{max(0, 2 - int(np.floor(np.log10(abs(x)))))}f}"
 
 
 # --------------------------------------------------------------------------------------------
@@ -2724,7 +2733,7 @@ def storm_summary_step(ctx, E, part):
     ed = evdir(ctx, E)
     cdir = ed / f"change_{part}"
     try:
-        r = storm_summary_mod().event_numbers(ed, part)
+        r = storm_summary_mod().event_numbers(ed, part, ctx.cfg)
         c["summary"] = {k: r[k] for k in ("verdict", "verdict_sentence", "headline", "cautions", "in_short")}
     except Exception as exc:
         summary_note(ctx, E, f"storm summary numbers of {part} not made ({type(exc).__name__}: {str(exc)[:120]})")
@@ -4322,9 +4331,25 @@ def change_lines(c, part, cfg=None):
     out.append(f"  change: median {c['median_m']:+.3f} m, p10 {c['p10_m']:+.3f}, p90 {c['p90_m']:+.3f}; level of "
                f"detection (95 %) median {fnum(c.get('lod_median_m'), '%.3f')} m")
     e, a = c["erosion"], c["accretion"]
-    out.append(f"  significant erosion: {e['cells']} cells, {e['area_m2']:.0f} m2, {e['volume_m3']:+.1f} m3")
-    out.append(f"  significant accretion: {a['cells']} cells, {a['area_m2']:.0f} m2, {a['volume_m3']:+.1f} m3")
-    out.append(f"  net over the significant cells: {c['net_m3']:+.1f} m3")
+    hl = (c.get("summary") or {}).get("headline") or {}      # storm_summary's numbers (an older record: none)
+    pm = hl.get("length_m") and hl.get("erosion_m3_per_m") is not None
+
+    def per_m(v):
+        return f", {sig3(v)} m3/m" if pm and v is not None else ""
+    out.append(f"  significant erosion: {e['cells']} cells, {e['area_m2']:.0f} m2, {e['volume_m3']:+.1f} m3"
+               + per_m(-(hl.get("erosion_m3_per_m") or 0.0)))
+    out.append(f"  significant accretion: {a['cells']} cells, {a['area_m2']:.0f} m2, {a['volume_m3']:+.1f} m3"
+               + per_m(hl.get("accretion_m3_per_m")))
+    out.append(f"  net over the significant cells: {c['net_m3']:+.1f} m3" + per_m(hl.get("net_m3_per_m")))
+    if pm:
+        most = []
+        for key, sign in (("loss", -1), ("gain", 1)):
+            v, w = hl.get(f"max_{key}_m3_per_m"), hl.get(f"max_{key}_where") or ""
+            if v:
+                most.append(f"{sig3(sign * v)} m3/m " + (f"near the {w}" if w.endswith(" end") else "in the middle"))
+        out.append(f"  m3/m: per meter of beach, over the {hl['length_m']:.0f} m of beach measured (its "
+                   f"{hl['bin_m']:g} m stretches alongshore holding compared cells; about {hl['width_m']:.0f} m "
+                   "across)" + (f"; the most in one {hl['bin_m']:g} m stretch: {', '.join(most)}" if most else ""))
     out.append("  volumes over the compared intertidal cells only: not a sediment budget")
     for n in c.get("dem_change_notes") or []:
         out.append(f"  dem_change.py: {n}")

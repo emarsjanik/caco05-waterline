@@ -7,15 +7,21 @@ Plain python3 (no pytest needed on the station; no network):
     python3 test_storm_summary.py [--keep DIR] [--render DIR]
 
 --render DIR also draws the look-at-it pages (erosion, accretion, no photo, a caution banner, no waves, the post3
-first look, a deep cut into a few % of the beach, a narrow view) into DIR, for a person to read before a change is
-committed.
+first look, a deep cut into a few % of the beach, a narrow view, the real-like 450 m strip with and without a photo)
+into DIR, for a person to read before a change is committed.
 
 WHAT.
   a. the numbers: the volumes, areas, cell counts and share equal storm_watch.change_numbers' on the same grids
      (a real dem_change.compare of synthetic DEMs); "up to" is the 5th percentile of the erosion cells, not the
      raw minimum; the rounding (2 significant figures, 0.05 m, whole percent from the cell counts: never "0 %"
-     beside sand lost, never "100 %" short of all; dump-truck loads halves up: never "about 0"); the nice colour
+     beside sand lost, never "100 %" short of all; dump-truck loads halves up: never "about 0"); the nice color
      limit; the verdicts, and "in places" (a deep cut into ~4 % of the beach is not "little"; noise is).
+  a2. per meter of beach (m3/m): L, the measured length of beach, for 450 x 12 m strips running N-S, E-W and
+     diagonally, without the alongshore gaps that hold no compared cell, and along STORM_FACING when set; m3/m x L
+     equals the m3 sums; the most in one 5 m stretch and "near the north end" / "in the middle"; 2 significant
+     figures and "none measurable"; the page's tiles, the net, the unit in words once; IN SHORT in m3/m first, the
+     totals in parentheses; storm_watch's CHANGE lines with the m3/m beside each m3; an older record (and an older
+     .json, colour_limit_m) still worded and read.
   b. the beach's direction: seaward found for beaches facing E, W, N and S (principal axes, the pre DEM falling
      seaward), for a round patch (a plane), for a patch longer across the beach than along it (a narrow view: the
      long axis, pointed downhill), and STORM_FACING used instead when set (turned to grid north); the profile falls
@@ -29,15 +35,20 @@ WHAT.
      photo (fetch_aerial's files, as test_dem_aerial.py makes them) and without one (the veil and the unmeasured
      shading told apart, each legend sample matching the map, measured in the PNG's pixels); the waves panel's
      peak in local time, and no waves; the waves read under owg.sh's lock; the KMZ named for its map (first look);
-     the profile's "the same" label pointing to the map when the changes are in places.
+     the profile's "the same" label pointing to the map when the changes are in places; a record without the
+     volumes per meter still drawn (page and KMZ); the map's extent inside the photo, and for the real-like strip
+     (450 m by 12 m north-south, the photo narrower than the old landscape extent) a portrait map inside the photo
+     with no blank margin and OCEAN over the photo's sea (and over the background without a photo).
   e. the KMZ: a zip with doc.kml first (valid XML: a GroundOverlay with gx:LatLonQuad, a ScreenOverlay legend) and
-     PNGs; its corners at the grid's latitude/longitude (geo_utm), see-through where nothing was compared.
+     PNGs; its corners at the grid's latitude/longitude (geo_utm), see-through where nothing was compared; its
+     description in m3/m; the .json's new fields beside the old.
   f. standalone --pre/--post: writes only under --out (the tree before and after); the default --out under
      archive/storm_summary/; "not rebuilt like for like" on the page; refused (exit 2, one line, nothing opened):
      a stem named for 2024-10-23, a stem whose window holds it, an event named for it, --out in archive/dems or
      next to the DEMs, a --pre newer than its --post; windows that share dates a caution.
   g. --event redraws an event's pages from its folder; --list lists it; --settings FILE is used.
-  h. Python 3.8 syntax of the new files; no "ERROR" or "WARNING" in any output.
+  h. Python 3.8 syntax of the new files; no "ERROR" or "WARNING" in any output; U.S. spelling (no colour, grey,
+     metre, centre) in every text drawn on the pages, the KMZ files, the IN SHORT lines and the output.
 
 STATION FILES. None are read: every DEM, wave record, photo and event folder is synthetic, in a temporary folder.
 """
@@ -50,6 +61,7 @@ import csv
 import io
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -78,6 +90,7 @@ NC, NR = 200, 220
 PRE_W, POST3_W, POST7_W = ("2026-11-03", "2026-11-09"), ("2026-11-12", "2026-11-14"), ("2026-11-12", "2026-11-18")
 FAILED = []
 OUTPUT = []                          # every captured output, checked for ERROR / WARNING at the end
+LAYS, KML, IN_SHORT = [], [], []     # every page drawn (its texts), Google Earth file and IN SHORT: checked for spelling
 
 
 def check(cond, msg, detail=""):
@@ -112,7 +125,7 @@ def unit(az):
 # ---------------------------------------------------------------------
 
 def beach(facing=75.8):
-    """Cell centres, alongshore a and seaward s (m) of a beach facing `facing` (deg) 70 m off the cameras."""
+    """Cell centers, alongshore a and seaward s (m) of a beach facing `facing` (deg) 70 m off the cameras."""
     E, N = np.meshgrid(GRID0[0] + (np.arange(NC) + 0.5) * CELL, GRID0[1] + (np.arange(NR) + 0.5) * CELL)
     o = np.array(CAM) + 70.0 * unit(facing)
     rx, ry = E - o[0], N - o[1]
@@ -127,13 +140,13 @@ def taper(a, s, a0, a1, s0, s1, edge=6.0):
     return fa * fs
 
 
-def write_stem(stem, dem, window):
+def write_stem(stem, dem, window, origin=GRID0, spread=0.1):
     stem = Path(stem)
     stem.parent.mkdir(parents=True, exist_ok=True)
     inside = np.isfinite(dem)
-    for suf, g in (("_dem", dem), ("_spread", np.where(inside, 0.1, np.nan)),
+    for suf, g in (("_dem", dem), ("_spread", np.where(inside, spread, np.nan)),
                    ("_count", np.where(inside, 9.0, np.nan))):
-        dem_change.write_grid(f"{stem}{suf}.asc", g, GRID0[0], GRID0[1], CELL)
+        dem_change.write_grid(f"{stem}{suf}.asc", g, origin[0], origin[1], CELL)
     Path(f"{stem}_info.json").write_text(json.dumps({"window_start": window[0], "window_end": window[1],
                                                      "first_date": window[0], "last_date": window[1], "days": 3,
                                                      "frames": {"c1": 30, "c2": 30}}))
@@ -189,12 +202,13 @@ def write_waves(base, storm=True, peak=3.6):
     return p
 
 
-def synthetic_photo(facing, x0, ytop, px, w, h):
-    """An aerial-looking picture (dunes, dry sand, wet sand, sea) of the beach facing `facing`."""
+def synthetic_photo(facing, x0, ytop, px, w, h, off=70.0):
+    """An aerial-looking picture (dunes, dry sand, wet sand, sea) of the beach facing `facing` (its line `off` m
+    seaward of the cameras: the wet sand from 18 m past it, the sea from 44 m)."""
     E = x0 + (np.arange(w) + 0.5) * px
     N = ytop - (np.arange(h) + 0.5) * px
     EE, NN = np.meshgrid(E, N)
-    o = np.array(CAM) + 70.0 * unit(facing)
+    o = np.array(CAM) + off * unit(facing)
     s = (EE - o[0]) * unit(facing)[0] + (NN - o[1]) * unit(facing)[1]
     img = np.zeros((h, w, 3), np.uint8)
     img[:] = (104, 124, 78)
@@ -206,11 +220,14 @@ def synthetic_photo(facing, x0, ytop, px, w, h):
     return img
 
 
-def write_photo(base, facing=75.8):
-    """basemap/ as fetch_aerial.py writes it (JPEG, world file, .json: MassGIS 2023, flown April 2023)."""
-    px, x0, ytop = 0.5, GRID0[0] - 150.0, GRID0[1] + NR * CELL + 150.0
-    w, h = int((NC * CELL + 300) / px), int((NR * CELL + 300) / px)
-    img = synthetic_photo(facing, x0, ytop, px, w, h)
+def write_photo(base, facing=75.8, bbox=None, off=70.0):
+    """basemap/ as fetch_aerial.py writes it (JPEG, world file, .json: MassGIS 2023, flown April 2023). bbox (x0,
+    x1, y0, y1): its cover (default: the grids and 150 m around them)."""
+    x0, x1, y0, y1 = bbox or (GRID0[0] - 150.0, GRID0[0] + NC * CELL + 150.0, GRID0[1] - 150.0,
+                              GRID0[1] + NR * CELL + 150.0)
+    px, ytop = 0.5, y1
+    w, h = int(round((x1 - x0) / px)), int(round((y1 - y0) / px))
+    img = synthetic_photo(facing, x0, ytop, px, w, h, off)
     jp, rec = fetch_aerial.write_photo(Path(base) / "basemap", dict(fetch_aerial.SOURCES[0]), img, x0, ytop, px, EPSG,
                                        {"request": "test", "flown": "April 2023"}, ["test"])
     return jp
@@ -224,25 +241,28 @@ def compare_quiet(a, b, out):
 
 
 def make_event(base, eid="2026-11-10_fc", parts=("post3", "post7"), kind="erosion", facing=75.8, shift=0.0,
-               small=False, setup_flag=False, turned=None, drift=None, narrow=False, post_trim=None):
+               small=False, setup_flag=False, turned=None, drift=None, narrow=False, post_trim=None, grids=None,
+               origin=GRID0, spread=0.1):
     """A storm-watch event folder as storm_watch.do_change leaves it: event.json, pre/, post3/, post7/ and
     change_<part>/ (the rebuilt pre DEM, dem_change.compare's grids and printed text, change_summary.json with
-    storm_watch.change_numbers' numbers and the fields do_change adds)."""
+    storm_watch.change_numbers' numbers and the fields do_change adds). grids: (pre, post) of its own (on a grid
+    at `origin`, with crossing spread `spread`), else beach_pair's."""
     ed = Path(base) / "archive/storm_watch/events" / eid
-    pre, post = beach_pair(kind, facing, shift, small, narrow=narrow, post_trim=post_trim)
+    pre, post = grids if grids is not None else beach_pair(kind, facing, shift, small, narrow=narrow,
+                                                           post_trim=post_trim)
     E = {"id": eid, "kind": "fc", "status": "closed", "storm_dates": ["2026-11-10", "2026-11-11"],
          "first_post": "2026-11-12",
          "observed": {"onset": "2026-11-10T09:00:00Z", "peak_hs": 3.6, "peak_time": "2026-11-10T20:00:00Z",
                       "end": "2026-11-12T03:00:00Z"},
          "pre": {"status": "final", "window": list(PRE_W), "stem": f"pre/pre_{PRE_W[0]}_{PRE_W[1]}"}, "change": {}}
-    write_stem(ed / E["pre"]["stem"], pre, PRE_W)
+    write_stem(ed / E["pre"]["stem"], pre, PRE_W, origin, spread)
     for part in parts:
         w = POST3_W if part == "post3" else POST7_W
         E[part] = {"status": "built", "window": list(w), "stem": f"{part}/{part}_{w[0]}_{w[1]}",
                    "usable": sw.drange(*w)[:3] if part == "post3" else sw.drange(*w)}
-        write_stem(ed / E[part]["stem"], post, w)
+        write_stem(ed / E[part]["stem"], post, w, origin, spread)
         cdir = ed / f"change_{part}"
-        ref = write_stem(cdir / f"pre_{PRE_W[0]}_{PRE_W[1]}", pre, PRE_W)
+        ref = write_stem(cdir / f"pre_{PRE_W[0]}_{PRE_W[1]}", pre, PRE_W, origin, spread)
         stem, text = compare_quiet(ref, ed / E[part]["stem"], cdir)
         (cdir / "dem_change.txt").write_text(text)
         nums = sw.change_numbers(stem, text)
@@ -264,14 +284,46 @@ def make_event(base, eid="2026-11-10_fc", parts=("post3", "post7"), kind="erosio
     return ed
 
 
-def new_base(tmp, name, waves=True, photo=False, facing=75.8):
+def new_base(tmp, name, waves=True, photo=False, facing=75.8, photo_bbox=None, photo_off=70.0):
     base = Path(tmp) / name
     (base / "archive").mkdir(parents=True)
     if waves:
         write_waves(base)
     if photo:
-        write_photo(base, facing)
+        write_photo(base, facing, photo_bbox, photo_off)
     return base
+
+
+# the real-like strip: CACO-05's page of 8 -> 22 Nov 2026 measured a strip about 450 m along a beach facing east
+# and 12 m across it; the photo fetch_aerial.py fetched (the DEM's cells and the cameras, 80 m around them) was
+# much narrower than the old map's landscape extent
+STRIP0 = (CAM[0] + 20.0, CAM[1] - 250.0)          # its grids' lower-left corner: 40 x 250 cells (80 m x 500 m)
+STRIP_PHOTO = (CAM[0] - 80.0, CAM[0] + 72.0 + 80.0, CAM[1] - 225.0 - 80.0, CAM[1] + 225.0 + 80.0)
+STRIP_OFF = 40.0                                   # the photo's beach line: the strip on its wet sand, the sea 12 m out
+
+
+def strip_pair(seed=3, facing=90.0, rows=250, cols=40, length=450.0, gaps=(), origin=STRIP0):
+    """(pre, post) of a long, narrow measured strip like CACO-05's of November 2026: `length` m alongshore (north-
+    south for facing 90) by 12 m across (the post DEM; the pre DEM 20 m), 60-72 m seaward of the cameras, the pre
+    falling 0.08 m/m seaward; post = pre + 0.08 m everywhere (dem_change's uniform-change warning) + 0.22 m over
+    about 100 cells 160-194 m north of the cameras, -0.38 m over 4 cells, + noise (with a spread of 0.24 m the level
+    of detection is about 14 cm). gaps: alongshore stretches (m from the cameras, (a0, a1)) with no post DEM; origin:
+    the grids' lower-left corner (rows x cols cells)."""
+    E, N = np.meshgrid(origin[0] + (np.arange(cols) + 0.5) * CELL, origin[1] + (np.arange(rows) + 0.5) * CELL)
+    us, ua = unit(facing), unit(facing - 90)
+    rx, ry = E - CAM[0], N - CAM[1]
+    x = rx * us[0] + ry * us[1] - 60.0           # across the beach, seaward, from the strip's landward edge
+    y = rx * ua[0] + ry * ua[1]                   # alongshore (north for a beach facing east)
+    half = length / 2
+    pre = np.where((x > -4) & (x < 16) & (np.abs(y) < half), 1.0 - 0.08 * x, np.nan)
+    rng = np.random.default_rng(seed) if hasattr(np.random, "default_rng") else np.random.RandomState(seed)
+    ch = 0.08 + rng.normal(0, 0.03, pre.shape)
+    ch = np.where((y > 160) & (y < 194) & (x > 0) & (x < 12), ch + 0.22, ch)
+    ch = np.where((y > -60) & (y < -56) & (x > 4) & (x < 8), -0.30, ch)
+    post_in = (x > 0) & (x < 12) & (np.abs(y) < half)
+    for a0, a1 in gaps:
+        post_in &= ~((y > a0) & (y < a1))
+    return pre, np.where(post_in, pre + ch, np.nan)
 
 
 # ---------------------------------------------------------------------
@@ -340,7 +392,7 @@ def numbers(tmp):
     check([ss.nice_limit(np.full(50, v)) for v in (0.1, 0.25, 0.3, 0.6, 0.9, 1.2, 1.7, 3.0)]
           == [0.25, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 2.0]
           and ss.nice_limit(np.r_[np.full(99, 0.2), 5.0]) == 0.25,
-          "the colour limit: the first nice value at or above the 98th percentile (one outlier does not set it)")
+          "the color limit: the first nice value at or above the 98th percentile (one outlier does not set it)")
     t = {k: v.replace(ss.NBSP, " ") for k, v in ss.headline_texts(hl, ss.verdict_of(hl)[0]).items()}
     trucks = f"{int(round(ss.sig2(abs(hl['erosion']['volume_m3']) / 10))):,}"
     check(t["lost"] == f"Sand lost: about {ss.fmt_num(hl['erosion']['volume_m3'])} m³ over "
@@ -395,6 +447,165 @@ def numbers(tmp):
     check(rec["in_short"][0].startswith("Mostly erosion. ") and 4 <= len(rec["in_short"]) <= 5
           and all(ln.isascii() for ln in rec["in_short"]) and "m3" in rec["in_short"][1]
           and not rec["cautions"], f"the email's IN SHORT lines: 4, plain ASCII ({rec['in_short']})")
+
+
+# ---------------------------------------------------------------------
+# a2. the volumes per meter of beach (m3/m)
+# ---------------------------------------------------------------------
+
+SYN0 = (419000.0, 4637600.0)        # a synthetic grid's lower-left corner (UTM 19N): 400 x 400 cells of 2 m
+
+
+def strip_grids(along_deg, length=450.0, width=12.0, gaps=(), plant=()):
+    """(diff, sig, pre, header) of a strip `length` m along azimuth `along_deg` by `width` m across, centered on the
+    grid, seaward 90 deg clockwise of along_deg (the pre falling 0.08 m/m that way). gaps: alongshore stretches (p0,
+    p1), m from the center toward along_deg, with no compared cell; plant: (p0, p1, change) over the whole width,
+    significant; elsewhere +0.02 m, not significant."""
+    n = 400
+    E, N = np.meshgrid(SYN0[0] + (np.arange(n) + 0.5) * CELL, SYN0[1] + (np.arange(n) + 0.5) * CELL)
+    cx, cy = SYN0[0] + n * CELL / 2, SYN0[1] + n * CELL / 2
+    ua, us = unit(along_deg), unit(along_deg + 90)
+    p = (E - cx) * ua[0] + (N - cy) * ua[1]
+    q = (E - cx) * us[0] + (N - cy) * us[1]
+    ok = (np.abs(p) < length / 2) & (np.abs(q) < width / 2)
+    for a0, a1 in gaps:
+        ok &= ~((p > a0) & (p < a1))
+    diff = np.where(ok, 0.02, np.nan)
+    for a0, a1, v in plant:
+        diff = np.where(ok & (p > a0) & (p < a1), v, diff)
+    with np.errstate(invalid="ignore"):
+        sig = np.where(ok & (np.abs(diff) > 0.05), diff, np.nan)
+    pre = np.where(ok, 1.0 - 0.08 * q, np.nan)
+    return diff, sig, pre, {"xllcorner": SYN0[0], "yllcorner": SYN0[1], "cellsize": CELL, "nrows": n, "ncols": n}
+
+
+def per_m_of(along_deg, cfg=None, **kw):
+    """The headline (with its volumes per meter) of a strip_grids strip, its seaward direction from beach_axis."""
+    diff, sig, pre, hdr = strip_grids(along_deg, **kw)
+    _, az, how = ss.beach_axis(diff, hdr, pre, hdr, cfg or {}, EPSG)
+    return ss.headline_numbers(diff, sig, CELL, 0.06, az, hdr), az, how
+
+
+def test_per_meter(tmp):
+    print("a2. the volumes per meter of beach (m3/m)")
+    with np.errstate(invalid="ignore"):
+        per_meter(tmp)
+
+
+def per_meter(tmp):
+    got = {}
+    for name, along, kw in (("N-S", 0.0, {}), ("E-W", 90.0, {}), ("diagonal", 45.0, {}),
+                            ("N-S, a 100 m gap", 0.0, {"gaps": ((-50.0, 50.0),)}),
+                            ("E-W, two gaps", 90.0, {"gaps": ((-150.0, -110.0), (60.0, 120.0))})):
+        hl, az, how = per_m_of(along, **kw)
+        got[name] = (hl["length_m"], round(az, 1), hl["width_m"], hl["along_from"])
+    want = {"N-S": 450.0, "E-W": 450.0, "diagonal": 450.0, "N-S, a 100 m gap": 350.0, "E-W, two gaps": 350.0}
+    check(all(abs(got[k][0] - want[k]) <= (0.0 if k.startswith(("N-S", "E-W")) and "gap" not in k else 10.0)
+              for k in want)
+          and abs(got["N-S"][1] - 90) < 1 and abs(got["E-W"][1] - 180) < 1 and abs(got["diagonal"][1] - 135) < 1
+          and all(abs(g[2] - 12.0) < 0.8 for k, g in got.items() if "gap" not in k)
+          and got["N-S"][3] == "south end" and got["E-W"][3] == "west end",
+          f"L, the measured length of beach: 450 m for a 450 x 12 m strip running N-S, E-W or diagonally; an "
+          f"alongshore gap with no compared cell is not counted (350 m); the width 12 m ({got})")
+    cfg_right, cfg_wrong = {"STORM_FACING": 90.0}, {"STORM_FACING": 0.0}
+    hr, azr, howr = per_m_of(0.0, cfg_right)
+    hw, azw, howw = per_m_of(0.0, cfg_wrong)
+    check(howr == howw == "STORM_FACING" and abs(azr - 90.5) < 0.6 and hr["length_m"] == 450.0
+          and hw["length_m"] <= 20.0,
+          f"STORM_FACING sets the alongshore axis (at right angles to it): 450 m when it says east, a strip read across "
+          f"its width when it says north ({hr['length_m']:g} / {hw['length_m']:g} m)")
+    plant = ((140.0, 200.0, -0.5), (-200.0, -100.0, 0.3), (-20.0, 20.0, -0.2))
+    res = {}
+    for along in (0.0, 90.0, 45.0):
+        hl, az, _ = per_m_of(along, plant=plant)
+        L = hl["length_m"]
+        res[along] = hl
+        check(abs(hl["erosion_m3_per_m"] * L - abs(hl["erosion"]["volume_m3"])) <= 0.051
+              and abs(hl["accretion_m3_per_m"] * L - hl["accretion"]["volume_m3"]) <= 0.051
+              and abs(hl["net_m3_per_m"] * L - hl["net_m3"]) <= 0.051
+              and abs(hl["net_m3_per_m"] - (hl["accretion_m3_per_m"] - hl["erosion_m3_per_m"])) < 1e-5
+              and hl["erosion"]["volume_m3"] < -400 and hl["accretion"]["volume_m3"] > 300,
+              f"along {along:g} deg: m3/m x L equals the m3 sums (erosion {hl['erosion_m3_per_m']:.4f} x {L:g} = "
+              f"{hl['erosion_m3_per_m'] * L:.2f} m3 / {hl['erosion']['volume_m3']:+.1f}; accretion, net)")
+    ns, ew = res[0.0], res[90.0]
+    check(abs(ns["max_loss_m3_per_m"] - 6.0) < 0.05 and abs(ns["max_gain_m3_per_m"] - 3.6) < 0.05
+          and ns["max_loss_where"] == "north end" and ns["max_gain_where"] == "south end"
+          and ew["max_loss_where"] == "east end" and ew["max_gain_where"] == "west end"
+          and res[45.0]["max_loss_where"] == "north end" and 360 < ns["max_loss_along_m"] < 425,
+          f"the largest loss and gain in one 5 m stretch (0.5 m x 12 m = 6 m3/m, 0.3 x 12 = 3.6; 2 m cells shared "
+          f"between the stretches, not 2 or 3 rows a stretch) and where: north / south end, east / west end "
+          f"({ns['max_loss_m3_per_m']:.3f} {ns['max_loss_where']}, {ns['max_gain_m3_per_m']:.3f} "
+          f"{ns['max_gain_where']}; E-W {ew['max_loss_where']}, {ew['max_gain_where']})")
+    mid, _, _ = per_m_of(0.0, plant=((-20.0, 20.0, -0.5),))
+    t = ss.headline_texts(mid, ss.verdict_of(mid)[0], plain=True)
+    tm = ss.headline_texts(ns, ss.verdict_of(ns)[0], plain=True)
+    check(mid["max_loss_where"] == "middle" and t["change"].endswith("; the most in one place: 6 m3/m lost in the "
+                                                                     "middle.")
+          and tm["change"].endswith("; the most in one place: 6 m3/m lost near the north end, 3.6 m3/m gained near the "
+                                    "south end."),
+          f"... in words: 'near the north end', 'in the middle' (the middle third) ({t['change'][-55:]} / "
+          f"{tm['change'][-80:]})")
+    check([ss.fmt_pm(x) for x in (0.0107, 0.24, 1.26, 12.4, 0.0, 1234.0, 0.000444, -0.24, 0.0999)]
+          == ["0.011", "0.24", "1.3", "12", "0", "1,200", "0.00044", "0.24", "0.1"],
+          "m3/m to 2 significant figures (0.011, 0.24, 1.3, 12), never in powers of ten")
+    none = dict(ns, erosion={"cells": 0, "area_m2": 0.0, "volume_m3": 0.0}, erosion_m3_per_m=0.0,
+                max_loss_m3_per_m=None, net_m3_per_m=ns["accretion_m3_per_m"])
+    tn = ss.headline_texts(none, ss.verdict_of(none)[0])
+    check(tn["lost_value"] == "none measurable" and tn["lost"] == "Sand lost: none measurable" and not tn["lost_sub"]
+          and tn["gained"].startswith("Sand gained: about 0.8" + ss.NBSP + "m³/m (cubic meters per meter of beach; ")
+          and tn["net"] == "Net: +0.8" + ss.NBSP + "m³/m (sand gained)",
+          f"none measurable when zero; the unit in words at the first value; the net signed ({tn['gained'][:70]} / "
+          f"{tn['net']})")
+    tp = ss.headline_texts(ns, ss.verdict_of(ns)[0])
+    check(tp["lost_value"] == "about 1" + ss.NBSP + "m³/m"
+          and tp["lost_sub"].startswith("per meter of beach, along 450" + ss.NBSP + "m of measured beach; ")
+          and " m³ in all over " in tp["lost_sub"].replace(ss.NBSP, " ") and "dump-truck" in tp["lost_sub"]
+          and tp["gained_sub"].startswith("per meter of beach, along 450")
+          and tp["per_m_caption"] == "How much sand, in m³/m (cubic meters per meter of beach):"
+          and tp["net"].startswith("Net: −") and tp["net"].endswith("(sand lost)"),
+          f"the page's tiles: m3/m, then 'per meter of beach, along 450 m of measured beach; ... m3 in all over ... m2'; "
+          f"the unit once in words; the net ({tp['lost_value']} / {tp['lost_sub'][:60]} / {tp['net']})")
+    rec = ss.summary_record(ns, "")
+    IN_SHORT.extend(rec["in_short"])
+    l1 = rec["in_short"][1]
+    check(l1.startswith("Sand lost: about 1 m3/m (cubic meters per meter of beach; 460 m3 in all over 1,200 m2, about "
+                        "46 dump-truck loads of 10 m3); sand gained: about 0.8 m3/m (360 m3 in all over 1,200 m2).")
+          and l1.index("m3/m") < l1.index(" m3 in all")
+          and l1.endswith(" Net: -0.21 m3/m (sand lost), along 450 m of measured beach.")
+          and "the most in one place: 6 m3/m lost near the north end" in rec["in_short"][2]
+          and all(x.isascii() for x in rec["in_short"]),
+          f"the email's IN SHORT: m3/m first, the totals in parentheses, the net; ASCII ({l1})")
+    # an older record (written before the volumes per meter): still words, still drawn
+    old = {k: v for k, v in ns.items() if k not in ss.PER_M_KEYS}
+    to = ss.headline_texts(old, ss.verdict_of(old)[0], plain=True)
+    ro = ss.summary_record(old, "")
+    check(to["lost"].startswith("Sand lost: about ") and " m3 over " in to["lost"] and "m3/m" not in "".join(
+        ro["in_short"]) and not to["net"] and "the most" not in to["change"]
+          and "per meter" not in ss.method_text(old) and "not a sediment budget" in ss.method_text(old),
+          f"a record without them: the m3 sentences as before ({to['lost'][:50]})")
+    c = {"status": "map", "cells_compared": 100, "area_m2": 400.0, "median_m": -0.1, "p10_m": -0.2, "p90_m": 0.0,
+         "lod_median_m": 0.06, "erosion": ns["erosion"], "accretion": ns["accretion"], "net_m3": ns["net_m3"]}
+    new_l = sw.change_lines(dict(c, summary={"headline": ns}), "post7")
+    old_l = sw.change_lines(dict(c, summary={"headline": old}), "post7")
+    none_l = sw.change_lines(c, "post7")
+    e_line = [x for x in new_l if x.startswith("  significant erosion")][0]
+    check(e_line.endswith(f"{ns['erosion']['volume_m3']:+.1f} m3, -{ns['erosion_m3_per_m']:.2f} m3/m")
+          and any(x.startswith("  net over the significant cells: ") and x.endswith(" m3/m") for x in new_l)
+          and any(x.startswith("  m3/m: per meter of beach, over the 450 m of beach measured (its 5 m stretches")
+                  and "the most in one 5 m stretch: -6.00 m3/m near the north end, +3.60 m3/m near the south end"
+                  in x for x in new_l)
+          and old_l == none_l and not any("m3/m" in x for x in old_l)
+          and old_l == [re.sub(r", [+-][\d.]+ m3/m$", "", x) for x in new_l if not x.startswith("  m3/m: ")],
+          f"storm_watch's CHANGE lines: the m3/m beside each m3 (the m3 kept); an older record: as before ({e_line})")
+    js = Path(tmp) / "old_summary.json"
+    js.write_text(json.dumps({"verdict": "Mostly erosion", "colour_limit_m": 0.5, "headline": old}))
+    r = ss.read_summary_json(js)
+    js2 = Path(tmp) / "new_summary.json"
+    js2.write_text(json.dumps({"verdict": "Mostly erosion", "color_limit_m": 0.75, "headline": ns}))
+    r2 = ss.read_summary_json(js2)
+    check(r["color_limit_m"] == 0.5 and r["headline"]["length_m"] is None and r2["color_limit_m"] == 0.75
+          and r2["headline"]["length_m"] == 450.0,
+          "a summary .json written before (colour_limit_m, no volumes per meter) still reads (color_limit_m)")
 
 
 # ---------------------------------------------------------------------
@@ -527,6 +738,7 @@ def test_cautions(tmp):
     ed = make_event(base, "2026-11-10_many", parts=("post7",), shift=-0.2, kind="none", setup_flag=True,
                     turned=["c1"], drift=0.3)
     c = ss.event_numbers(ed, "post7")
+    IN_SHORT.extend(c["in_short"])
     check(len(c["cautions"]) == 4 and sum(ln.startswith("CAUTION: ") for ln in c["in_short"]) == 4,
           "four triggers: four lines, and four CAUTION lines in the email's IN SHORT", c["cautions"])
 
@@ -620,11 +832,11 @@ def waves_lock(tmp, cfg):
     check(w3 is not None and not (base2 / "logs").exists(), "no logs/owg.lock: read as before, nothing created")
 
 
-def grey(img, x, y):
+def gray(img, x, y):
     return float(np.mean(img[int(y), int(x), :3]))
 
 
-def legend_greys(tmp):
+def legend_grays(tmp):
     """No photo: the map's 'measured, no clear change' veil and the unmeasured pre-storm shading are told apart, and
     each legend sample looks like its own part of the map (the 'not measured' one is not a white the map lacks)."""
     from PIL import Image
@@ -637,11 +849,11 @@ def legend_greys(tmp):
     x0, top, x1, bot = lay["map_bbox_px"]
     e0, e1, n0, n1 = lay["map_extent"]
     h = inp["h"]
-    Ec, Nc = ss.cell_centres(h, inp["diff"].shape)
+    Ec, Nc = ss.cell_centers(h, inp["diff"].shape)
     ok, sok = np.isfinite(inp["diff"]), np.isfinite(inp["sig"])
     pre = inp["pre"]
 
-    def interior(m):                 # cells whose 3 x 3 neighbourhood is all in m: away from the outline
+    def interior(m):                 # cells whose 3 x 3 neighborhood is all in m: away from the outline
         k = m.copy()
         for dr in (-1, 0, 1):
             for dc in (-1, 0, 1):
@@ -651,7 +863,7 @@ def legend_greys(tmp):
     def at(m):
         xs = x0 + (Ec[m] - e0) / (e1 - e0) * (x1 - x0)
         ys = top + (n1 - Nc[m]) / (n1 - n0) * (bot - top)
-        return float(np.median([grey(img, x, y) for x, y in zip(xs, ys)])) if xs.size else float("nan")
+        return float(np.median([gray(img, x, y) for x, y in zip(xs, ys)])) if xs.size else float("nan")
     measured = at(interior(ok & ~sok))
     unmeasured = at(interior(np.isfinite(pre) & ~ok))
 
@@ -664,7 +876,7 @@ def legend_greys(tmp):
     check(unmeasured - measured >= 30 and abs(ns - measured) < abs(ns - unmeasured)
           and abs(none_r - unmeasured) < abs(none_r - measured) and abs(none_r - unmeasured) <= 15
           and sample("none") < 250,
-          f"no photo: measured-no-change {measured:.0f} and the unmeasured pre-storm shading {unmeasured:.0f} (grey "
+          f"no photo: measured-no-change {measured:.0f} and the unmeasured pre-storm shading {unmeasured:.0f} (gray "
           f"levels) are told apart; the legend's samples ({ns:.0f}, not measured {none_r:.0f}) each match their own")
 
 
@@ -719,7 +931,25 @@ def test_event(tmp):
           and "change_summary.json" in inp3["footer"][2],
           "the footer: intertidal only (a GPS or drone survey for the rest), the station, the technical files")
     lay = ss.draw_page(inp7, Path(tmp) / "p7.png")
-    check(lay["photo"] and png_size(Path(tmp) / "p7.png")[1] == 1000, "the post7 page: no tag, 1000 px tall")
+    LAYS.append(lay)
+    e, pe = lay["map_extent"], lay["photo_extent"]
+    check(lay["photo"] and 1000 <= png_size(Path(tmp) / "p7.png")[1] <= 1100 and lay["layout"] == "landscape"
+          and pe[0] <= e[0] and e[1] <= pe[1] and pe[2] <= e[2] and e[3] <= pe[3] and lay["ocean"] is not None,
+          f"the post7 page: no tag, about 1000 px tall, a landscape map inside the photo ({lay['size_px']})")
+    old = {k: v for k, v in inp7["rec"]["headline"].items() if k not in ss.PER_M_KEYS}
+    rec_old = ss.summary_record(old, "")
+    inp_old = dict(inp7, rec=rec_old, footer=[inp7["footer"][0], ss.method_text(old), inp7["footer"][2]])
+    lay_o = ss.draw_page(inp_old, Path(tmp) / "p7_old.png")
+    k_o = ss.write_kmz(inp_old, Path(tmp) / "p7_old.kmz")
+    with zipfile.ZipFile(str(Path(tmp) / "p7_old.kmz")) as z:
+        kml_o = z.read("doc.kml").decode()
+    LAYS.append(lay_o)
+    KML.extend(k_o["legend_texts"] + [kml_o])
+    IN_SHORT.extend(inp3["rec"]["in_short"] + inp7["rec"]["in_short"])
+    check(png_size(Path(tmp) / "p7_old.png")[0] == 1600 and k_o["bytes"] > 0
+          and any("m³" in t for t in lay_o["texts"]) and not any("m³/m" in t for t in lay_o["texts"])
+          and "m³/m" not in kml_o and not any("m3/m" in x for x in rec_old["in_short"]),
+          "a record written before the volumes per meter (no m3/m in its headline) still draws its page and KMZ, in m3")
 
     run_main(["--event-dir", ed, "--part", "post7", "--base", base])
     kml = {}
@@ -729,6 +959,7 @@ def test_event(tmp):
     kns = "{http://www.opengis.net/kml/2.2}"
     n3, n7 = (ET.fromstring(kml[part]).find(f"{kns}Document/{kns}name").text for part in ("post3", "post7"))
     d3 = kml["post3"]
+    KML.extend(kml.values())
     check(n3 == "Marconi Beach after the storm of 10–11 Nov 2026 (first look: 12–14 Nov 2026)"
           and n7 == "Marconi Beach after the storm of 10–11 Nov 2026 (after: 12–18 Nov 2026)"
           and "FIRST LOOK: 3 usable days" in d3 and "before (3–9 Nov 2026) and after (12–14 Nov 2026)" in d3,
@@ -747,8 +978,9 @@ def test_event(tmp):
           "no photo and no wave record: the page is still drawn (light background and the pre DEM's shading; "
           "the waves panel says so)", out[-400:])
     lay = ss.draw_page(inp, Path(tmp) / "plain.png")
+    LAYS.append(lay)
     check(not lay["photo"], "... and it says it drew no photo")
-    legend_greys(tmp)
+    legend_grays(tmp)
 
     print("   a deep cut into a few % of the beach")
     base5 = new_base(tmp, "scarp")
@@ -789,7 +1021,69 @@ def test_event(tmp):
     from PIL import Image
     a = np.asarray(Image.open(io.BytesIO(img)))
     check(a.shape[2] == 4 and a[..., 3].min() == 0 and a[..., 3].max() >= 230,
-          "the overlay is RGBA: coloured cells opaque, nothing where nothing was compared")
+          "the overlay is RGBA: colored cells opaque, nothing where nothing was compared")
+    t3 = {k: v.replace(ss.NBSP, " ") for k, v in inp3["rec"]["texts"].items()}
+    hl3 = js["headline"]
+    check("m³/m (cubic meters per meter of beach; " in d3.replace(ss.NBSP, " ") and t3["lost"] in d3.replace(
+        ss.NBSP, " ") and t3["net_sentence"] in d3.replace(ss.NBSP, " ") and "the most in one place: " in d3
+          and "Volumes per meter of beach cover only the measured intertidal width" in d3 and "light gray" in d3,
+          f"the KMZ's description in m3/m too: the sand lost and gained, the net, the most in one place ({t3['lost']})")
+    check(all(k in hl3 for k in ss.PER_M_KEYS) and hl3["length_m"] > 200 and hl3["erosion_m3_per_m"] > 0
+          and abs(hl3["erosion_m3_per_m"] * hl3["length_m"] - abs(hl3["erosion"]["volume_m3"])) <= 0.051
+          and js["color_limit_m"] == 0.5 and "colour_limit_m" not in js and js["headline"]["erosion"] == cs["erosion"],
+          f"storm_summary_post3.json: the volumes per meter beside the totals (kept), color_limit_m "
+          f"({hl3['erosion_m3_per_m']} m3/m x {hl3['length_m']} m)")
+    strip_map(tmp)
+
+
+def strip_map(tmp):
+    """The real-like strip (450 m by 12 m, north-south, a beach facing east; the photo as fetch_aerial.py fetches it:
+    the DEM's cells and the cameras, 80 m around them): the map stays inside the photo (a portrait map, every compared
+    cell in view), OCEAN over the photo's sea; and the same without a photo."""
+    from PIL import Image
+    print("   the real-like strip: the map inside the photo")
+    out = {}
+    for name, photo in (("strip", True), ("strip_plain", False)):
+        base = new_base(tmp, name, photo=photo, facing=90.0, photo_bbox=STRIP_PHOTO, photo_off=STRIP_OFF)
+        ed = make_event(base, parts=("post7",), grids=strip_pair(), origin=STRIP0, spread=0.24)
+        inp = ss.event_inputs(ed, "post7", base, ss.load_cfg(base), base / "basemap", EPSG)
+        png = Path(tmp) / f"{name}.png"
+        lay = ss.draw_page(inp, png)
+        LAYS.append(lay)
+        out[name] = (inp, lay, np.asarray(Image.open(str(png)).convert("RGB")).astype(int))
+    inp, lay, img = out["strip"]
+    e, pe = lay["map_extent"], lay["photo_extent"]
+    h, ok = inp["h"], np.isfinite(inp["diff"])
+    Ec, Nc = ss.cell_centers(h, ok.shape)
+    c = h["cellsize"]
+    data = (Ec[ok].min() - c / 2, Ec[ok].max() + c / 2, Nc[ok].min() - c / 2, Nc[ok].max() + c / 2)
+    old_w = (data[3] - data[2] + 2 * ss.MAP_MARGIN_M) / (5.6 / 8.05)          # the old landscape extent's width
+    hl = inp["rec"]["headline"]
+    check(abs(hl["length_m"] - 450) <= 5 and abs(hl["width_m"] - 12) < 0.5 and old_w > 2.5 * (pe[1] - pe[0])
+          and abs(inp["az"] - 90) < 3,
+          f"the strip: {hl['length_m']:g} m of measured beach, {hl['width_m']:g} m across; the old landscape map would "
+          f"have been {old_w:.0f} m wide over a {pe[1] - pe[0]:.0f} m photo")
+    inside = pe[0] - 1e-6 <= e[0] and e[1] <= pe[1] + 1e-6 and pe[2] - 1e-6 <= e[2] and e[3] <= pe[3] + 1e-6
+    in_view = (e[0] + 5 <= data[0] and data[1] <= e[1] - 5 and e[2] + 5 <= data[2] and data[3] <= e[3] - 5)
+    x0, top, x1, bot = (int(round(v)) for v in lay["map_bbox_px"])
+    face = np.array([int(ss.PLAIN_FACE[i:i + 2], 16) for i in (1, 3, 5)])
+    blank = float(np.mean(np.all(np.abs(img[top + 2:bot - 2, x0 + 2:x1 - 2] - face) <= 3, axis=2)))
+    check(lay["layout"] == "portrait" and inside and in_view and blank < 0.002 and (x1 - x0) < (bot - top),
+          f"the map stays inside the photo (extent {e[0]:.0f}-{e[1]:.0f} E in the photo's {pe[0]:.0f}-{pe[1]:.0f}), "
+          f"north up in a portrait panel, every compared cell in view with a margin; no blank margin "
+          f"({100 * blank:.2f} % of the map's pixels the plain background)")
+    oc = lay["ocean"]
+    sea_x = CAM[0] + STRIP_OFF + 44.0                                          # the synthetic photo's sea starts here
+    check(oc is not None and oc[0] - oc[2] / 2 > max(data[1], sea_x) and oc[0] + oc[2] / 2 <= min(e[1], pe[1])
+          and e[2] < oc[1] - oc[3] / 2 and oc[1] + oc[3] / 2 < e[3],
+          f"OCEAN over the photo's sea: seaward of every compared cell, inside the map and the photo "
+          f"({oc and round(oc[0] - oc[2] / 2)}-{oc and round(oc[0] + oc[2] / 2)} E; the data end at "
+          f"{data[1]:.0f}, the sea starts at {sea_x:.0f})")
+    inp2, lay2, _ = out["strip_plain"]
+    oc2, e2 = lay2["ocean"], lay2["map_extent"]
+    check(not lay2["photo"] and lay2["layout"] == "portrait" and oc2 is not None and oc2[0] - oc2[2] / 2 > data[1]
+          and e2[0] <= oc2[0] - oc2[2] / 2 and oc2[0] + oc2[2] / 2 <= e2[1],
+          "... without a photo: the same portrait map, OCEAN over the background seaward of the data")
 
 
 # ---------------------------------------------------------------------
@@ -925,6 +1219,14 @@ def test_py38_and_output():
             check(False, f"{f} parses as Python 3.8", exc)
     bad = [o for o in OUTPUT if "ERROR" in o or "WARNING" in o]
     check(not bad, f"no ERROR or WARNING in any of the {len(OUTPUT)} outputs", bad[:1])
+    brit = re.compile(r"colour|grey|metre|centre", re.I)
+    words = [t for lay in LAYS for t in lay["texts"]] + KML + IN_SHORT + OUTPUT
+    found = sorted({m.group(0) for w in words for m in brit.finditer(w)})
+    drawn = [t for lay in LAYS for t in lay["texts"]]
+    check(LAYS and KML and IN_SHORT and not found and "Colored only where the change is larger than the method's noise"
+          in drawn and "Measured, no clear change" in drawn and any("gray" in k for k in KML),
+          f"U.S. spelling: no colour, grey, metre or centre in any text of the {len(LAYS)} pages drawn, the Google "
+          f"Earth files, the IN SHORT lines or the command's output", found)
 
 
 # ---------------------------------------------------------------------
@@ -934,7 +1236,9 @@ def test_py38_and_output():
 def render_cases(tmp, outdir):
     """The look-at-it pages: erosion (photo, post7), accretion (photo), no photo (the post DEM narrower than the
     pre: unmeasured shading), a caution banner, no waves, the post3 first look; a deep cut into a few % of the beach
-    ("Erosion in places"), a narrow view (the long axis across the beach)."""
+    ("Erosion in places"), a narrow view (the long axis across the beach); the real-like strip (450 m by 12 m,
+    north-south, the photo narrower than a landscape map's extent: a portrait map inside the photo) and the same
+    without a photo."""
     outdir = Path(outdir)
     outdir.mkdir(parents=True, exist_ok=True)
     cases = [("1_erosion", dict(photo=True), dict(parts=("post7",)), "post7"),
@@ -945,7 +1249,11 @@ def render_cases(tmp, outdir):
              ("5_no_waves", dict(photo=True, waves=False), dict(parts=("post7",)), "post7"),
              ("6_post3", dict(photo=True), dict(parts=("post3",)), "post3"),
              ("7_scarp_in_places", dict(photo=True), dict(parts=("post7",), kind="scarp"), "post7"),
-             ("8_narrow_view", dict(photo=True), dict(parts=("post7",), narrow=True), "post7")]
+             ("8_narrow_view", dict(photo=True), dict(parts=("post7",), narrow=True), "post7"),
+             ("9_real_strip", dict(photo=True, facing=90.0, photo_bbox=STRIP_PHOTO, photo_off=STRIP_OFF),
+              dict(parts=("post7",), grids=strip_pair(), origin=STRIP0, spread=0.24), "post7"),
+             ("10_real_strip_no_photo", dict(), dict(parts=("post7",), grids=strip_pair(), origin=STRIP0,
+                                                     spread=0.24), "post7")]
     for name, bkw, ekw, part in cases:
         base = new_base(Path(tmp) / "render", name, **bkw)
         ed = make_event(base, **ekw)
@@ -960,7 +1268,7 @@ def render_cases(tmp, outdir):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--keep", default=None, help="keep the temporary files in this folder")
-    ap.add_argument("--render", default=None, help="also draw the six look-at-it pages into this folder")
+    ap.add_argument("--render", default=None, help="also draw the look-at-it pages into this folder")
     args = ap.parse_args()
     tmp = args.keep or tempfile.mkdtemp(prefix="test_storm_summary_")
     Path(tmp).mkdir(parents=True, exist_ok=True)
@@ -968,6 +1276,7 @@ def main():
         if args.render:
             render_cases(tmp, args.render)
         test_numbers(tmp)
+        test_per_meter(tmp)
         test_direction(tmp)
         test_cautions(tmp)
         test_event(tmp)
