@@ -50,6 +50,12 @@ python3 test_storm_watch.py
 Takes about 1 minute. The last line must be `all storm watch tests passed`.
 
 ```
+python3 test_storm_summary.py
+```
+
+Takes about 1 minute. The last line must be `all storm summary tests passed`.
+
+```
 python3 test_station_status.py
 ```
 
@@ -174,6 +180,60 @@ cat logs/storm_watch_last_run
 
 Expect `no events` on a calm week. `--status` only reads: it never changes a file. The station status
 (`station_status.txt` after the next cron run) now has a `storm watch` line.
+
+## The storm summary page
+
+With each erosion/accretion map (the first look a few days after the storm, then the 7-day map) the
+station also draws ONE page in plain words, "what the storm did to the beach", for anyone: a beach
+manager, the public, a colleague on a phone. It is the first attachment of the report email, whose
+text now opens with an `IN SHORT:` paragraph (the same numbers in a few lines).
+
+What it shows:
+- a map of only where the beach measurably changed, over the aerial photo in `basemap/` (when
+  `fetch_aerial.py` has fetched one): red = sand lost (beach lower), blue = sand gained (beach higher),
+  darker = more; light grey = measured, no clear change; nothing = not measured (dune, upper beach, water);
+- the sand lost and gained (m3, and dump-truck loads of 10 m3), how much the beach dropped where it
+  changed, how much of the measured beach changed, and a one-line verdict ("Mostly erosion", "Erosion in
+  places" for a deep cut into a small part of the beach, "Little measurable change", ...);
+- the typical beach profile across the beach, before and after;
+- the storm's waves, with the before / storm / after days;
+- a red CAUTION box when the numbers may not mean sand moved (the whole beach moved the same way, very
+  few cells, wave setup, a camera that turned after the storm, the before-storm map drifted): check
+  before sharing such a page.
+The numbers are the change map's own (the same sums as `change_summary.json`), over the intertidal
+beach only: not a sediment budget. The dune and the bluff need a GPS or drone survey.
+
+Where it is: in the event's folder, next to the technical map,
+
+```
+ls archive/storm_watch/events/*/change_post*/storm_summary_*
+```
+
+`storm_summary_post3.png` / `storm_summary_post7.png` (the page), `.kmz` (the same map for Google
+Earth: double-click it) and `.json` (its numbers).
+
+To redraw an event's pages (nothing is rebuilt; useful after `fetch_aerial.py` fetched a photo):
+
+```
+python3 storm_summary.py --list
+python3 storm_summary.py --event 2026-11-09_fc
+```
+
+(use an event id that `--list` prints). To make the same page for any two DEMs, for example two of the
+cron's 7-day DEMs:
+
+```
+python3 storm_summary.py --pre archive/dems/dem_2026-11-05_7d --post archive/dems/dem_2026-11-19_7d
+```
+
+It writes the change map and the page into `archive/storm_summary/<pre>_to_<post>/` (never next to the
+DEMs; `--out DIR` for another folder, `--title "..."` for your own title). This compares the two DEMs as
+they were built (not rebuilt like for like, as the storm watch does), and the page says so. Give the older
+DEM as `--pre`: a `--pre` newer than its `--post` is refused ("swap them"), and two DEMs whose dates
+overlap get a caution on the page.
+
+If the page cannot be drawn, the storm watch writes a NOTE in the event's `log.txt` and in
+`logs/storm_watch.log` and sends the report with the technical map as before.
 
 ## 11. Turning it off
 
