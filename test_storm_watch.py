@@ -68,11 +68,13 @@ WHAT (docs/VALIDATION.md 2.10):
       STORM_POST_DAYS refused outside 1..30, the window cross-checks as warnings.
   T18 the storm summary page (storm_summary.py, the real script on the fake builder's grids): after each change map,
       its page and KMZ in change_<part>/, recorded in the change record with the headline numbers (equal to the
-      change map's) and the verdict; the report email attaches the page FIRST (then the technical maps, the KMZ
-      last; under MAX_ATTACH the page keeps its place) and opens with an "IN SHORT:" paragraph, the rest of the body
-      as before; the summary run is given SUMMARY_TIMEOUT_S. A stand-in that exits 1, and one that hangs past the
-      timeout: a NOTE in the run line and the event's log.txt (never ERROR or WARNING), the event goes on, the email
-      still goes with the technical map and its IN SHORT. (Alerts mode makes none: T15.)
+      change map's) and the verdict; the report email attaches the page FIRST (then the technical map and both DEM
+      maps, all kept, the KMZ last; under MAX_ATTACH the page keeps its place) and opens with an "IN SHORT:"
+      paragraph, the rest of the body as before; the summary run is given SUMMARY_TIMEOUT_S and the run's
+      --settings FILE. A stand-in that exits 1, and one that hangs past the timeout (after writing a .part, which is
+      removed): a NOTE in the run line and the event's log.txt (never ERROR or WARNING), the event goes on, the email
+      still goes with the technical map and its IN SHORT. (Alerts mode makes none: T15. T8: the post7 page carries
+      the drift caution of its +0.10 m reprocessing.)
   T16 storm_watch.sh: --install-cron / --remove-cron refused on a setup-managed NUC (~/stationTools/
       crontab_new_station.txt, a temporary HOME); waterline_station.conf checked, sourced, its exports reach python.
 
@@ -1383,6 +1385,15 @@ def t8():
                   f"LIKE FOR LIKE: every row +0.10 m before post7 (a reprocessing): outside the cut the change is "
                   f"{med_out:+.3f} m; the rebuilt pre sits {c7['drift_rebuilt_minus_original_pre_m']:+.3f} m from the "
                   "original record")
+            cau7 = (c7.get("summary") or {}).get("cautions") or []
+            js7 = json.loads((ed / "change_post7/storm_summary_post7.json").read_text()) \
+                if (ed / "change_post7/storm_summary_post7.json").exists() else {}
+            d7 = abs(c7["drift_rebuilt_minus_original_pre_m"])
+            check(any(f"rebuilt today, differs from the one first built by {d7:.2f} m" in x for x in cau7)
+                  and js7.get("cautions") == cau7
+                  and not any("rebuilt today" in x for x in (c3.get("summary") or {}).get("cautions") or []),
+                  f"the post7 summary page carries the drift caution of the +0.10 m reprocessing (post3's none) "
+                  f"({cau7[:1]})")
         else:
             check(False, f"change post7 made a map ({c7.get('why')})")
         for part in ("pre", "post3", "post7"):
@@ -1481,14 +1492,17 @@ def t18():
     gi = simple_ground(days_of("2026-10-20", "2026-11-30"))
     storm = datetime(2026, 11, 14, 3, tzinfo=UTC)
 
-    def summary_runner(timeouts):
-        """The fake builder, the technical map's PNG written as dem_change.py writes it, and the summary script
-        (storm_watch.SUMMARY_SCRIPT, real or a stand-in) run for real with the timeout it is given."""
+    def summary_runner(timeouts, argvs=None):
+        """The fake builder, the technical map's PNG written as dem_change.py writes it, each DEM's map as dem_map.py
+        writes it, and the summary script (storm_watch.SUMMARY_SCRIPT, real or a stand-in) run for real with the
+        timeout it is given."""
         fake = fake_runner_factory()
 
         def run(argv, log_path=None, timeout=None):
             if argv[1] == str(sw.SUMMARY_SCRIPT):
                 timeouts.append(timeout)
+                if argvs is not None:
+                    argvs.append(list(argv))
                 return sw.subprocess_runner(argv, log_path, timeout=timeout)
             rc, out = fake(argv, log_path)
             if Path(argv[1]).name == "dem_change.py":
@@ -1496,16 +1510,18 @@ def t18():
                 o = Path(argv[argv.index("--output-dir") + 1])
                 (o / ("change_" + Path(A).name.replace("dem_", "") + "_to_" + Path(B).name.replace("dem_", "")
                       + ".png")).write_bytes(b"\x89PNG technical map")
+            if Path(argv[1]).name == "dem_map.py" and Path(argv[2] + "_dem.asc").exists():
+                Path(argv[2] + "_map.png").write_bytes(b"\x89PNG DEM map")
             return rc, out
         run.calls = fake.calls
         return run
 
-    def scenario(tmp, last_day, script=None, timeout_s=None):
+    def scenario(tmp, last_day, script=None, timeout_s=None, argvs=None, **ctx_kw):
         base = make_base(tmp, "summary")
         write_marconi(base / "archive/waves_marconi.csv",
                       [(e, h, "blend", 1, 60, 9) for e, h in storm_hours(start, 45, storm_at=storm)])
         timeouts, sent, lines, took = [], {}, {}, {}
-        runner = summary_runner(timeouts)
+        runner = summary_runner(timeouts, argvs)
         keep = (sw.SUMMARY_SCRIPT, sw.SUMMARY_TIMEOUT_S)
         try:
             if script is not None:
@@ -1516,7 +1532,7 @@ def t18():
                 t0 = time.time()
                 ev, ctx, line = run_day(base, d, gi, runner=runner, email=True,
                                         mailer=lambda s_, t_, b_, a_: sent.setdefault(
-                                            s_, (b_, [Path(x).name for x in a_])) and 0)
+                                            s_, (b_, [Path(x).name for x in a_])) and 0, **ctx_kw)
                 lines[d], took[d] = line, time.time() - t0
         finally:
             sw.SUMMARY_SCRIPT, sw.SUMMARY_TIMEOUT_S = keep
@@ -1529,9 +1545,12 @@ def t18():
                     by_kind["report_post3" if k == "first look" else "report_post7"] = v
         return base, ed, E, ctx, by_kind, lines, took, timeouts
 
-    # the real page
+    # the real page (with a --settings FILE of this run's own: passed on to storm_summary.py)
     with tempfile.TemporaryDirectory() as tmp:
-        base, ed, E, ctx, rep_, lines, took, timeouts = scenario(tmp, "2026-11-25")
+        sfile = Path(tmp) / "my storm settings.conf"
+        sfile.write_text('STORM_SITE="Marconi Beach (test settings)"\n')
+        argvs = []
+        base, ed, E, ctx, rep_, lines, took, timeouts = scenario(tmp, "2026-11-25", argvs=argvs, settings_path=sfile)
         c3, c7 = E["change"].get("post3") or {}, E["change"].get("post7") or {}
         js = json.loads((ed / "change_post3/change_summary.json").read_text())
         check(c3.get("summary_png") == "change_post3/storm_summary_post3.png"
@@ -1548,9 +1567,17 @@ def t18():
         b3, a3 = rep_.get("report_post3", ("", []))
         b7, a7 = rep_.get("report_post7", ("", []))
         tech = Path(js["png"]).name if js.get("png") else "?"
-        check(a3[:2] == ["storm_summary_post3.png", tech] and a3[-1] == "storm_summary_post3.kmz"
-              and a7[0] == "storm_summary_post7.png" and a7[-1] == "storm_summary_post7.kmz",
-              f"the report emails attach the summary page FIRST, then the technical map(s), the KMZ last ({a3})")
+        tech7 = json.loads((ed / "change_post7/change_summary.json").read_text()).get("png") or "?"
+        pre_map, p3_map, p7_map = (Path(E[k]["stem"]).name + "_map.png" for k in ("pre", "post3", "post7"))
+        check(a3 == ["storm_summary_post3.png", tech, pre_map, p3_map, "storm_summary_post3.kmz"]
+              and a7 == ["storm_summary_post7.png", Path(tech7).name, pre_map, p7_map, "storm_summary_post7.kmz"],
+              f"the report emails attach the summary page FIRST, then the technical map and both DEM maps (all kept), "
+              f"the KMZ last ({a3})")
+        sa = [a for a in argvs if "--settings" in a]
+        js3 = json.loads((ed / "change_post3/storm_summary_post3.json").read_text())
+        check(len(argvs) == 2 and len(sa) == 2 and all(a[a.index("--settings") + 1] == str(sfile.resolve()) for a in sa)
+              and js3["title"].startswith("Marconi Beach (test settings) after the storm"),
+              f"this run's --settings FILE is passed on to storm_summary.py, whose page uses it ({js3['title']})")
         head = b3.split("\n")
         check(head[0] == "IN SHORT:" and head[1].startswith("  Mostly erosion. ") and head[2].startswith("  Sand lost: about ")
               and any(ln.startswith("  The one-page summary for anyone is attached first (storm_summary_post3.png)")
@@ -1578,7 +1605,12 @@ def t18():
     # a summary that fails, and one that hangs: a NOTE, and the event goes on
     for what, code, tmo in (("exits 1", "import sys\nprint('Traceback (most recent call last):\\n  boom')\nsys.exit(1)\n",
                              None),
-                            ("hangs", "import time\ntime.sleep(60)\n", 2)):
+                            ("hangs", "import sys, time\nfrom pathlib import Path\n"
+                                      "a = sys.argv\np = a[a.index('--part') + 1]\n"
+                                      "c = Path(a[a.index('--event-dir') + 1]) / ('change_' + p)\n"
+                                      "(c / ('storm_summary_' + p + '.png.part')).write_bytes(b'half a page')\n"
+                                      "print('wrote storm_summary_' + p + '.png.part', flush=True)\n"
+                                      "time.sleep(60)\n", 2)):
         with tempfile.TemporaryDirectory() as tmp:
             stand = Path(tmp) / "stand_in_summary.py"
             stand.write_text(code)
@@ -1599,8 +1631,10 @@ def t18():
                   f"... the event goes on: the report still goes, with the technical map and its IN SHORT ({a3})")
             if tmo:
                 d_rep = next(d for d, ln in lines.items() if "storm summary of post3" in ln)
-                check(took[d_rep] < 30 and not list((ed / "change_post3").glob("*.part")),
-                      f"... the hang is stopped after the timeout: that run took {took[d_rep]:.1f} s")
+                check(took[d_rep] < 30 and (ed / "log.txt").exists() and not list((ed / "change_post3").glob("*.part"))
+                      and "stopped: still running after 2 s" in log and "wrote storm_summary_post3.png.part" in log,
+                      f"... the hang is stopped after the timeout (that run took {took[d_rep]:.1f} s), and the half-written "
+                      "storm_summary_post3.png.part it left is removed")
     print(f"  ({time.time() - t_start:.1f} s)")
 
 

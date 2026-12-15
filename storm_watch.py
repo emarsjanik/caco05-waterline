@@ -126,8 +126,9 @@ THE STORM SUMMARY PAGE (storm_summary.py). After each change map, "What the stor
 for anyone (a beach manager, the public, a phone): the map of only where the beach measurably changed (red lower,
 blue higher) over the aerial photo, the sand lost and gained, the typical lowering, the share that changed, a
 verdict, the typical cross-shore profile before and after, the storm's waves, and a CAUTION banner when the numbers
-may not mean sand moved; and the same map for Google Earth. Drawn by storm_summary.py in a subprocess (a crash or a
-hang past 300 s is a NOTE in the event's log.txt and never stops the event), into change_<part>/ of the event; the
+may not mean sand moved; and the same map for Google Earth. Drawn by storm_summary.py in a subprocess (with this
+run's --settings FILE when given; a crash or a hang past 300 s is a NOTE in the event's log.txt and never stops the
+event; it reads the waves under owg.sh's lock, as observe() does), into change_<part>/ of the event; the
 report email attaches it first and opens with an "IN SHORT:" paragraph (its numbers computed here from the same
 grids, so they come also when the drawing fails). Alerts mode: none. Redraw: storm_summary.py --event <id>.
 
@@ -2403,8 +2404,9 @@ class Ctx:
     def __init__(self, base, now, cfg, cron, mode="live", out_root=None, opener=None, runner=None, mailer=None,
                  sleep=time.sleep, local_now=None, forecast_dir=None, save_raw=None, email=True, fetch=True,
                  coverage_cap=None, ground_src=None, log_path=None, stamp_path=None, msmtp="msmtp",
-                 send_waits=(30, 60, 0)):
+                 send_waits=(30, 60, 0), settings_path=None):
         self.base = Path(base)
+        self.settings_path = Path(settings_path).resolve() if settings_path else None   # main's --settings FILE
         self.now = utc(now)
         self.cfg, self.cron = cfg, cron
         self.mode = mode
@@ -2728,7 +2730,9 @@ def storm_summary_step(ctx, E, part):
         summary_note(ctx, E, f"storm summary numbers of {part} not made ({type(exc).__name__}: {str(exc)[:120]})")
     png, kmz = cdir / f"storm_summary_{part}.png", cdir / f"storm_summary_{part}.kmz"
     rc, out = ctx.run([sys.executable, str(SUMMARY_SCRIPT), "--event-dir", str(ed), "--part", part,
-                       "--base", str(ctx.base)], ed / "log.txt", timeout=SUMMARY_TIMEOUT_S)
+                       "--base", str(ctx.base)]
+                      + (["--settings", str(ctx.settings_path)] if ctx.settings_path else []),
+                      ed / "log.txt", timeout=SUMMARY_TIMEOUT_S)
     for p in cdir.glob("storm_summary_*.part"):        # a run stopped while writing
         try:
             p.unlink()
@@ -4938,7 +4942,7 @@ def replay_refusal(base, start, end, out_dir, cron, cfg, lag):
 
 
 def replay(base, start, end, out_dir, cfg, cron, lag=2, runner=None, local_now=None, sleep=time.sleep,
-           mailer=None):
+           mailer=None, settings_path=None):
     """Day by day from START to END at the live run time: the archived forecasts of that day when there are any,
     else the observed waves as a perfect forecast; the observed waves cut at the run time; the ground file
     capped at the day minus `lag`. Writes only under out_dir; emails are bodies only. -> exit code."""
@@ -4977,7 +4981,8 @@ def replay(base, start, end, out_dir, cfg, cron, lag=2, runner=None, local_now=N
         for d in drange(start, end):
             ctx = Ctx(base, live_run_time(d), cfg, cron, mode="replay", out_root=out, runner=runner, mailer=mailer,
                       sleep=sleep, local_now=local_now, coverage_cap=dadd(d, -lag), ground_src=gsrc,
-                      log_path=out / "storm_watch.log", stamp_path=out / "last_run", email=False, fetch=False)
+                      log_path=out / "storm_watch.log", stamp_path=out / "last_run", email=False, fetch=False,
+                      settings_path=settings_path)
             ctx.has_hs = bool(gi and gi.get("has_hs"))
             run_once(ctx, ground_override=gi if gi is not None else {"latest": None, "counts": {}, "earliest": {}})
             for eid, what in ctx.touched.items():
@@ -5281,7 +5286,8 @@ def main(argv=None):
         except ValueError:
             print("--replay START END: UTC dates YYYY-MM-DD")
             return 1
-        return replay(base, a, b, args.out_dir, cfg, cron, lag=args.replay_lag_days)
+        return replay(base, a, b, args.out_dir, cfg, cron, lag=args.replay_lag_days,
+                      settings_path=spath if args.settings else None)
     if (args.now or args.forecast_dir) and not args.dry_run:
         print("--now and --forecast-dir go with --dry-run (a live run uses the live forecast)")
         return 1
@@ -5295,7 +5301,7 @@ def main(argv=None):
         return print_status(Ctx(base, now, cfg, cron, mode="status", email=False, fetch=False))
     mode = "dry" if args.dry_run else "live"
     ctx = Ctx(base, now, cfg, cron, mode=mode, forecast_dir=args.forecast_dir, save_raw=args.save_raw,
-              email=not args.no_email, fetch=not args.no_fetch)
+              email=not args.no_email, fetch=not args.no_fetch, settings_path=spath if args.settings else None)
     for n in cron_notes + set_notes:
         (ctx.warn if n.startswith("WARNING: ") else ctx.note)(n)
     lockf = None

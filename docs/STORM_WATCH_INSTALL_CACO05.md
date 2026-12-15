@@ -193,7 +193,8 @@ What it shows:
   `fetch_aerial.py` has fetched one): red = sand lost (beach lower), blue = sand gained (beach higher),
   darker = more; light grey = measured, no clear change; nothing = not measured (dune, upper beach, water);
 - the sand lost and gained (m3, and dump-truck loads of 10 m3), how much the beach dropped where it
-  changed, how much of the measured beach changed, and a one-line verdict ("Mostly erosion", ...);
+  changed, how much of the measured beach changed, and a one-line verdict ("Mostly erosion", "Erosion in
+  places" for a deep cut into a small part of the beach, "Little measurable change", ...);
 - the typical beach profile across the beach, before and after;
 - the storm's waves, with the before / storm / after days;
 - a red CAUTION box when the numbers may not mean sand moved (the whole beach moved the same way, very
@@ -227,7 +228,9 @@ python3 storm_summary.py --pre archive/dems/dem_2026-11-05_7d --post archive/dem
 
 It writes the change map and the page into `archive/storm_summary/<pre>_to_<post>/` (never next to the
 DEMs; `--out DIR` for another folder, `--title "..."` for your own title). This compares the two DEMs as
-they were built (not rebuilt like for like, as the storm watch does), and the page says so.
+they were built (not rebuilt like for like, as the storm watch does), and the page says so. Give the older
+DEM as `--pre`: a `--pre` newer than its `--post` is refused ("swap them"), and two DEMs whose dates
+overlap get a caution on the page.
 
 If the page cannot be drawn, the storm watch writes a NOTE in the event's `log.txt` and in
 `logs/storm_watch.log` and sends the report with the technical map as before.

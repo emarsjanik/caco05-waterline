@@ -23,21 +23,28 @@ colleague on a phone, and a Google Earth file of the same map:
     erosion cells, and their 5th percentile as "up to": not the raw minimum),
     the share of the measured beach that changed measurably, the level of
     detection, and a verdict ("Mostly erosion", "Mostly accretion", "Mixed:
-    erosion and accretion", "Little measurable change");
+    erosion and accretion"; under 10 % of the cells changed: "Erosion in
+    places" (or accretion, or both) when a side stands out from the noise by
+    its size, else "Little measurable change");
   * the BEACH PROFILE: the typical cross-shore profile before and after (the
     medians of the compared cells in bins one cell wide across the beach);
     the cross-shore axis is the minor principal axis of the compared cells
     (a patch not twice as long as wide: the downhill direction of a plane
-    through the pre DEM), seaward where the pre DEM falls; STORM_FACING
-    (deg true) overrides both;
+    through the pre DEM; a patch longer across the beach than along it: the
+    long axis, as that plane says), seaward where the pre DEM falls;
+    STORM_FACING (deg true) overrides them;
   * the WAVES: the hourly beach-equivalent wave height the storm watch reads
-    (storm_watch.read_observed) from the pre window's start to the post
-    window's end, with the Before / Storm / After bands and the peak;
+    (storm_watch.read_observed, under owg.sh's lock as the storm watch reads
+    them) from the pre window's start to the post window's end, with the
+    Before / Storm / After bands and the peak;
   * a CAUTION banner whenever the numbers may not mean sand moved: dem_change's
     uniform-change WARNING, its "only N cells compared" NOTE, the wave-setup
     flag of change_summary.json, a camera that turned in the post window but
     not in the pre, a rebuilt pre DEM that drifted from the original by more
     than the level of detection;
+  * on the first look (post3), a FIRST LOOK tag saying what follows, by
+    storm_watch.try_post7's own rules: the 7-day map, a shorter one when the
+    next storm cut the window, or none (this is the only post-storm map);
   * a footer: only the intertidal beach is measured (the dune, the bluff and
     the upper beach need a GPS or drone survey), the station, the time, and
     the technical files.
@@ -56,7 +63,8 @@ nothing anywhere else. Standalone (any two dem_from_contours.py stems): the
 change map (dem_change.compare, not rebuilt like for like), its grids and
 dem_change.txt, the page and the KMZ, all in --out (default
 archive/storm_summary/<pre>_to_<post>/, never next to the DEMs, never in
-archive/dems/).
+archive/dems/). A --pre newer than its --post is refused (the page would
+call erosion accretion); windows that share dates are a caution.
 
 The 23 Oct 2024 blind check: a stem, event or window naming 2024-10-23 is
 refused (exit 2) before anything named for it is opened.
@@ -66,7 +74,7 @@ Usage:
         [--out DIR] [--title TEXT] [--base BASE]
     python3 storm_summary.py --event 2026-11-09_fc [--base BASE]     redraw an event's page(s) from its folder
     python3 storm_summary.py --list [--base BASE]                     the events with change maps
-    python3 storm_summary.py --event-dir DIR --part post3 [--base BASE]   (storm_watch.py's own call)
+    python3 storm_summary.py --event-dir DIR --part post3 [--base BASE] [--settings FILE]   (storm_watch.py's call)
 Exit status: 0 drawn; 1 nothing to draw or a drawing failed; 2 refused (bad arguments, the blind date).
 """
 
@@ -102,9 +110,13 @@ TRUCK_M3 = 10.0                                      # one dump-truck load
 MIN_BIN_CELLS = 5                                    # a profile bin needs this many compared cells
 MIN_UNIFORM_CELLS = 50                               # dem_change.py's --min-uniform-cells
 MIN_LOD_M = 0.05                                     # dem_change.py's --min-lod (standalone mode)
-LITTLE_SHARE = 0.10                                  # under this share of significant cells: little change
+LITTLE_SHARE = 0.10                                  # under this share of significant cells: little change, unless
+LOCAL_LOD_FACTOR = 2.0                               # ... one side's typical change is this many LoDs (noise: ~1)
+NOISE_SIDE_SHARE = 0.05                              # ... or one side alone holds this share (noise: ~2.5 % a side)
 DOMINANT = 2.0                                       # one side's volume this many times the other's: "mostly"
 ROUND_RATIO = 2.0                                    # principal variances closer than this: no long axis
+FLAT_SLOPE = 0.005                                   # a plane through the pre DEM flatter than this: no downhill
+OWG_LOCK_WAIT_S = 60.0                               # wait this long for owg.sh's lock before reading the waves
 MAP_MARGIN_M = 20.0
 MIN_MAP_M = 60.0
 KMZ_UPSAMPLE = 4
@@ -116,9 +128,11 @@ BLIND_NAMES = (BLIND, BLIND.replace("-", ""))
 INK, INK2, MUTED, AXIS, GRID = "#1f1e1c", "#52514e", "#898781", "#c3c2b7", "#e6e5df"
 LOST = ["#f7b0aa", "#ee827b", "#e05452", "#b8302f", "#7d1a1b"]      # red arm, light -> dark (sand lost)
 GAINED = ["#9dc8f7", "#6aabf1", "#338ced", "#1b64be", "#0e3d7e"]    # blue arm, light -> dark (sand gained)
-NOT_SIG = {"photo": ("#ecebe8", 0.72), "plain": ("#a3a29c", 0.55)}  # measured, no clear change (face, alpha)
+NOT_SIG = {"photo": ("#ecebe8", 0.72), "plain": ("#8f8e88", 0.6)}   # measured, no clear change (face, alpha)
 PLAIN_FACE = "#f7f6f2"                                               # no photo: the background
-PRE_SHADE = ("#cfcec8", "#eeede8")                                   # no photo: the pre DEM, low -> high
+PRE_SHADE = ("#e2e1db", "#f2f1ec")                                   # no photo: the pre DEM, low -> high (paler
+                                                                     # than the veil over it: not read as measured)
+MEASURED_EDGE = "#52514e"                                            # the outline of the measured area
 CAUTION = "#dc3c3d"
 BAND = {"Before": "#ecebe7", "Storm": "#f5e3d3", "Between": "#f5e3d3", "After": "#ecebe7"}
 WAVE_LINE = "#3c4650"
@@ -170,8 +184,27 @@ def fmt_h(x):
 
 
 def fmt_pct(share):
+    """A share as whole percent: 'less than 1' above 0 and under 0.5 %, 'more than 99' from 99.5 % up to (not at)
+    100 %: never '0' for some, nor '100' for not all."""
     p = 100.0 * float(share or 0)
-    return "less than 1" if 0 < p < 0.5 else f"{p:.0f}"
+    if 0 < p < 0.5:
+        return "less than 1"
+    if 99.5 <= p < 100:
+        return "more than 99"
+    return f"{p:.0f}"
+
+
+def half_up(x):
+    """x rounded to a whole number, halves up (Python's round() takes 0.5 to 0)."""
+    return int(math.floor(float(x) + 0.5))
+
+
+def cm_of(x, digits=0):
+    """|x| (m) in centimetres: '6', or with `digits` decimals ('5.8'); at least 1 cm."""
+    v = 100.0 * abs(float(x))
+    if digits:
+        return f"{max(v, 0.1):.{digits}f}"
+    return str(max(1, half_up(v)))
 
 
 def nice_limit(values):
@@ -224,15 +257,43 @@ def headline_numbers(diff, sig, cell, lod=None):
     return h
 
 
+LITTLE = ("Little measurable change",
+          "Most of the measured beach is as high as before, within what the cameras can tell apart.")
+IN_PLACES = {"e": ("Erosion in places", "Most of the measured beach is as high as before, but in places it is clearly "
+                                        "lower: sand was lost there (see the map)."),
+             "a": ("Accretion in places", "Most of the measured beach is as high as before, but in places it is "
+                                          "clearly higher: sand was gained there (see the map)."),
+             "m": ("Erosion and accretion in places", "Most of the measured beach is as high as before, but in places "
+                                                      "it is clearly lower, and in others higher (see the map).")}
+
+
 def verdict_of(h):
-    """-> (verdict, one plain sentence) from the headline numbers."""
+    """-> (verdict, one plain sentence) from the headline numbers. Under LITTLE_SHARE of the cells significant, the
+    change is little only when neither side stands out from the noise (a 95 % level of detection passes ~2.5 % of
+    the cells a side by chance, by about 1 LoD): a side stands out with at least one dump-truck load AND a typical
+    change of LOCAL_LOD_FACTOR LoDs or more, or NOISE_SIDE_SHARE of the cells on its own ("Erosion in places": a
+    scarp cut into a few % of the beach is not "little")."""
     n = h.get("cells_compared") or 0
     ve, va = abs(h["erosion"]["volume_m3"]), abs(h["accretion"]["volume_m3"])
     if not n:
         return "No measured change", "No part of the beach was measured both before and after."
-    if (h.get("significant_share") or 0) < LITTLE_SHARE or ve + va == 0:
-        return ("Little measurable change",
-                "Most of the measured beach is as high as before, within what the cameras can tell apart.")
+    if ve + va == 0:
+        return LITTLE
+    if (h.get("significant_share") or 0) < LITTLE_SHARE:
+        lod = h.get("lod_median_m") or MIN_LOD_M
+
+        def stands_out(typical, side, vol):
+            return vol >= TRUCK_M3 and ((typical or 0) >= LOCAL_LOD_FACTOR * lod
+                                        or side["cells"] >= NOISE_SIDE_SHARE * n)
+        ce = stands_out(h.get("drop_typical_m"), h["erosion"], ve)
+        ca = stands_out(h.get("rise_typical_m"), h["accretion"], va)
+        if not (ce or ca):
+            return LITTLE
+        if ce and (not ca or ve >= DOMINANT * va):
+            return IN_PLACES["e"]
+        if ca and (not ce or va >= DOMINANT * ve):
+            return IN_PLACES["a"]
+        return IN_PLACES["m"]
     if ve >= DOMINANT * va:
         return "Mostly erosion", "Sand was lost: where the beach changed, it is mostly lower than before."
     if va >= DOMINANT * ve:
@@ -246,7 +307,7 @@ def headline_texts(h, verdict, plain=False):
     m3, m2, approx = (" m3", " m2", "about") if plain else (sp + "m³", sp + "m²", "≈")
     e, a = h["erosion"], h["accretion"]
     trucks = abs(e["volume_m3"]) / TRUCK_M3
-    k = int(round(sig2(trucks)))                  # whole loads, 2 significant figures: 9.9 -> 10, 123 -> 120
+    k = max(1, half_up(sig2(trucks)))             # whole loads, 2 significant figures: 9.9 -> 10, 123 -> 120, 0.5 -> 1
     t = (f"less than one dump-truck load of 10{m3}" if trucks < 0.5 else
          f"{approx}{sp}{k:,} dump-truck load{'' if k == 1 else 's'} of 10{m3}")
     out = {"lost": (f"Sand lost: about {fmt_num(e['volume_m3'])}{m3} over {fmt_num(e['area_m2'])}{m2} ({t})"
@@ -263,11 +324,11 @@ def headline_texts(h, verdict, plain=False):
         return v.replace("less than ", "less than" + sp) + sp + "m"
     drop = f"dropped by {m(h['drop_typical_m'])} typically, up to {m(h['drop_max_m'])}" if e["cells"] else None
     rise = f"rose by {m(h['rise_typical_m'])} typically, up to {m(h['rise_max_m'])}" if a["cells"] else None
-    if verdict.startswith("Mixed") and drop and rise:
+    if verdict in ("Mixed: erosion and accretion", IN_PLACES["m"][0]) and drop and rise:
         out["change"] = (f"Where the beach is lower: by {m(h['drop_typical_m'])} typically, up to "
                          f"{m(h['drop_max_m'])}; where it is higher: by {m(h['rise_typical_m'])} typically, up to "
                          f"{m(h['rise_max_m'])}.")
-    elif verdict == "Mostly accretion" and rise:
+    elif verdict in ("Mostly accretion", IN_PLACES["a"][0]) and rise:
         out["change"] = f"Where it changed, the beach {rise}."
     elif drop and (not rise or abs(e["volume_m3"]) >= abs(a["volume_m3"])):
         out["change"] = f"Where it changed, the beach {drop}."
@@ -276,9 +337,11 @@ def headline_texts(h, verdict, plain=False):
     else:
         out["change"] = "No part of the measured beach changed by more than the method can tell apart."
     lod = h.get("lod_median_m")
-    out["share"] = (f"{fmt_pct(h.get('significant_share'))}{sp}% of the measured beach changed measurably"
-                    + (f"; changes smaller than about {max(1, int(round(100 * lod)))}{sp}cm cannot be told from "
-                       "noise." if lod else "."))
+    # the share from the cell counts, not change_numbers' 3-decimal significant_share (1 cell of 2500 is not "0 %")
+    n = h.get("cells_compared") or 0
+    share = (e["cells"] + a["cells"]) / n if n else 0.0
+    out["share"] = (f"{fmt_pct(share)}{sp}% of the measured beach changed measurably"
+                    + (f"; changes smaller than about {cm_of(lod)}{sp}cm cannot be told from noise." if lod else "."))
     return out
 
 
@@ -287,11 +350,12 @@ FEW_RE = re.compile(r"NOTE: only (\d+) cell\(s\) compared")
 LOD_RE = re.compile(r"^level of detection\s*:\s*median ([\d.]+) m", re.M)
 
 
-def caution_lines(text, setup=None, turned=(), drift=None, lod=None):
+def caution_lines(text, setup=None, turned=(), drift=None, lod=None, extra=()):
     """The caution banner's lines, in plain words (empty: no caution). text: dem_change.py's printed output (its
     uniform-change WARNING and its 'only N cells compared' NOTE); setup: change_summary.json's setup record;
     turned: cameras that turned in the post window but not in the pre; drift: the rebuilt pre DEM minus the
-    original (m); lod: the median level of detection (m)."""
+    original (m); lod: the median level of detection (m); extra: lines of the caller's own (standalone: the two
+    DEMs' windows overlap)."""
     out = []
     m = UNIFORM_RE.search(text or "")
     if m:
@@ -305,9 +369,16 @@ def caution_lines(text, setup=None, turned=(), drift=None, lod=None):
                    "or how much the beach changed; the numbers are a rough hint only.")
     s = setup or {}
     if s.get("flag"):
-        out.append(f"The waves differed between the before and after days enough that wave setup alone could shift the "
-                   f"heights by about {fmt_h(s.get('c_error_25pct_m') or 0)} m, more than the method's noise: read the "
-                   "change with care.")
+        # in cm, as the headline's noise limit is: '0.05 m, more than the method's noise' beside 'about 6 cm' read
+        # as a contradiction; one decimal when both round to the same whole cm
+        err = s.get("c_error_25pct_m") or 0
+        a, b = cm_of(err), (cm_of(lod) if lod else None)
+        if b is not None and a == b:
+            a, b = cm_of(err, 1), cm_of(lod, 1)
+        out.append("The waves differed between the before and after days enough that wave setup alone could shift the "
+                   f"heights by about {a} cm, more than "
+                   + (f"the {b} cm the method can tell apart" if b is not None else "the method's noise")
+                   + ": read the change with care.")
     for cam in turned:
         out.append(f"Camera {cam} changed its aim after the storm (the daily pointing check), not before: part of "
                    "the change may be the camera's move, not the sand's.")
@@ -315,6 +386,7 @@ def caution_lines(text, setup=None, turned=(), drift=None, lod=None):
         out.append(f"The before-storm map, rebuilt today, differs from the one first built by {abs(drift):.2f} m "
                    f"(more than the {lod:.2f} m level of detection): processing changed in between; read the change "
                    "with care.")
+    out += list(extra)
     return out
 
 
@@ -334,10 +406,10 @@ def turned_cameras(flags, pre_dates, post_dates):
     return [c for c in ("c1", "c2") if sw.moved(flags or {}, c, post_dates) and not sw.moved(flags or {}, c, pre_dates)]
 
 
-def summary_record(h, text, setup=None, turned=(), drift=None):
+def summary_record(h, text, setup=None, turned=(), drift=None, extra=()):
     """{headline, verdict, verdict_sentence, cautions, in_short} from the numbers and the change map's notes."""
     v, sentence = verdict_of(h)
-    cautions = caution_lines(text, setup, turned, drift, h.get("lod_median_m"))
+    cautions = caution_lines(text, setup, turned, drift, h.get("lod_median_m"), extra)
     return {"headline": h, "verdict": v, "verdict_sentence": sentence, "cautions": cautions,
             "in_short": in_short_lines(h, v, sentence, cautions), "texts": headline_texts(h, v)}
 
@@ -432,7 +504,9 @@ def seaward_azimuth(E, N, z, facing=None, epsg=None):
     """The seaward direction (deg from grid north) of the compared cells: STORM_FACING (deg true, turned to grid
     north) when set; else the minor principal axis of the cells' positions (the intertidal band is long
     alongshore), pointing where the pre DEM falls (least-squares slope); a patch not ROUND_RATIO times longer than
-    wide: the downhill direction of a plane through it. -> (azimuth or None, how)."""
+    wide: the downhill direction of a plane through it. The minor axis is checked against that plane: more than 45
+    deg off its downhill direction (a narrow view, or a small patch, longer across the beach than along it), the
+    long axis is the cross-shore one, pointed downhill. -> (azimuth or None, how)."""
     E, N, z = (np.asarray(a, float).ravel() for a in (E, N, z))
     if facing is not None:
         g = 0.0
@@ -448,15 +522,20 @@ def seaward_azimuth(E, N, z, facing=None, epsg=None):
         return None, "too few cells"
     x, y = E - E.mean(), N - N.mean()
     w, v = np.linalg.eigh(np.cov(np.vstack([x, y])))
+    coef = np.linalg.lstsq(np.column_stack([np.ones_like(x), x, y]), z, rcond=None)[0]
+    g = float(np.hypot(coef[1], coef[2]))
+    down = -coef[1:] / g if g >= FLAT_SLOPE else None          # the plane's downhill direction (None: flat)
     if w[1] >= ROUND_RATIO * max(w[0], 1e-12):
-        minor = v[:, 0]
-        s = x * minor[0] + y * minor[1]
-        slope = np.linalg.lstsq(np.column_stack([np.ones_like(s), s]), z, rcond=None)[0][1]
-        u = -minor if slope > 0 else minor
-        how = "principal axes"
+        minor, major = v[:, 0], v[:, 1]
+        if down is not None and abs(float(minor @ down)) < math.cos(math.radians(45)):
+            u = major if float(major @ down) > 0 else -major
+            how = "principal axes (the long one runs across the beach: the slope says so)"
+        else:
+            s = x * minor[0] + y * minor[1]
+            slope = np.linalg.lstsq(np.column_stack([np.ones_like(s), s]), z, rcond=None)[0][1]
+            u = -minor if slope > 0 else minor
+            how = "principal axes"
     else:
-        coef = np.linalg.lstsq(np.column_stack([np.ones_like(x), x, y]), z, rcond=None)[0]
-        g = np.hypot(coef[1], coef[2])
         if g < 1e-9:
             return None, "a flat, round patch"
         u = -coef[1:] / g
@@ -485,6 +564,17 @@ def profile_bins(Ec, Nc, pre, post, az, cell):
     return {"x": xs, "pre": a, "post": b, "n": n}
 
 
+def profile_same_text(pr, any_significant):
+    """The profile's label when before and after are the same within 3 cm everywhere across the beach, else None.
+    With coloured cells on the map it says that the typical profile hides them (a scarp in one stretch of the beach
+    is not 'the same')."""
+    a, b = np.asarray(pr["pre"], float), np.asarray(pr["post"], float)
+    if not a.size or float(np.max(np.abs(b - a))) >= 0.03:
+        return None
+    return "Before and after: the same within a few cm" + (
+        "\n(the changes are in places: see the map)" if any_significant else "")
+
+
 # ---------------------------------------------------------------------
 # time and the waves
 # ---------------------------------------------------------------------
@@ -507,12 +597,32 @@ def local_stamp(dt, tz):
     return t.strftime("%a %d %b %Y %H:%M ") + (t.tzname() or tz)
 
 
-def wave_series(base, cfg, h0, h1, bands):
+def read_waves(base, cfg, h1, notes=None):
+    """storm_watch.read_observed under owg.sh's lock, as its observe() reads them (marconi_waves.py rewrites
+    archive/waves_marconi.csv in place): waited for up to OWG_LOCK_WAIT_S, read without it when owg.sh still holds
+    it (a note). The lock is taken only when logs/owg.lock exists (nothing is created). -> Obs, or None."""
+    lock, lockf = Path(base) / "logs/owg.lock", None
+    if lock.exists():
+        try:
+            lockf = sw.take_lock(lock, OWG_LOCK_WAIT_S, poll=5.0)
+        except Exception:                   # no flock(2) here: read as before
+            lockf = None
+        else:
+            if lockf is None and notes is not None:
+                notes.append(f"owg.sh held logs/owg.lock for {OWG_LOCK_WAIT_S:g} s: the waves were read without it")
+    try:
+        return sw.read_observed(base, sw.hour_dt(h1), cfg, h_end=h1)
+    except Exception:
+        return None
+    finally:
+        sw.release_lock(lockf)
+
+
+def wave_series(base, cfg, h0, h1, bands, notes=None):
     """The hourly beach-equivalent wave height (storm_watch.read_observed's 'val') on [h0, h1] in local time, the
     bands [(label, h_start, h_end)] and the peak (in the storm band, else anywhere). None when there is no value."""
-    try:
-        o = sw.read_observed(base, sw.hour_dt(h1), cfg, h_end=h1)
-    except Exception:
+    o = read_waves(base, cfg, h1, notes)
+    if o is None:
         return None
     hs = np.full(h1 - h0 + 1, np.nan)
     k0 = h0 - o.h0
@@ -555,12 +665,12 @@ def date_text(a, b):
 # the inputs of a page: an event's change map, or two stems
 # ---------------------------------------------------------------------
 
-def load_cfg(base):
+def load_cfg(base, settings=None):
     """The storm watch's settings as storm_watch.py reads them (storm_watch_station.conf, then
-    storm_watch_settings.conf; the cron's for the defaults)."""
+    storm_watch_settings.conf or its --settings FILE; the cron's for the defaults)."""
     base = Path(base)
     cron, _ = sw.cron_settings(base)
-    cfg, _ = sw.load_settings([base / sw.STATION_FILE, base / sw.SETTINGS_FILE], cron)
+    cfg, _ = sw.load_settings([base / sw.STATION_FILE, Path(settings) if settings else base / sw.SETTINGS_FILE], cron)
     return cfg
 
 
@@ -601,7 +711,7 @@ def common_inputs(diff, sig, h, pre_full, h_pre, cfg, base, basemap, rec, epsg):
     return {"diff": diff, "sig": sig, "h": h, "pre": pre, "pre_full": pre_full, "h_pre": h_pre, "az": az,
             "az_how": how, "profile": prof, "photo": ph, "photo_text": photo_text, "photo_why": photo_why,
             "lim": lim, "rec": rec, "epsg": epsg, "site": sw.site_of(cfg), "station": sw.station_of(cfg),
-            "cfg": cfg, "base": Path(base)}
+            "cfg": cfg, "base": Path(base), "notes": []}
 
 
 def intertidal_text(cfg, pre, ok):
@@ -619,8 +729,53 @@ def intertidal_text(cfg, pre, ok):
 def method_text(h):
     lod = h.get("lod_median_m")
     return ("How to read it: a cell is coloured only where the change is larger than the method's noise there "
-            "(95 % level of detection" + (f", about {max(1, int(round(100 * lod)))} cm here" if lod else "") + "); "
+            "(95 % level of detection" + (f", about {cm_of(lod)} cm here" if lod else "") + "); "
             "the volumes add up those cells only, over the measured beach: not a sediment budget.")
+
+
+def short_date(d):
+    """'16 Nov' for an ISO date."""
+    x = datetime.strptime(str(d)[:10], "%Y-%m-%d")
+    return f"{x.day} {x:%b}"
+
+
+def in_days(days):
+    return "in a day or two" if days <= 1 else f"in about {days} days"
+
+
+def first_look_tag(E, cfg, pa, pb, p1):
+    """The post3 page's tag: a first look, and what follows it, by storm_watch.try_post7's own rules: the
+    STORM_POST_DAYS map (in about as many days as its window runs past this one's); a shorter one when the next
+    storm cut the post window after this one's; none when the cut came within it, or when these usable days took
+    the whole window (post7 is then 'same as post3'). Once the event has decided post7 (a redraw), what it did."""
+    pd = int(cfg.get("STORM_POST_DAYS") or 7)
+    head = f"FIRST LOOK: {sw.plural(p1, 'usable day')} after the storm; "
+    fp = E.get("first_post") or pa
+    if not (fp and pb):
+        return head + f"a {pd}-day map should follow"
+    cap = sw.dadd(fp, pd - 1)
+    ob = E.get("observed") or {}
+    cut = ob.get("cut_date") if (ob.get("cut_state") in ("pending", "cut") and ob.get("cut_date")
+                                 and ob["cut_date"] <= cap) else None
+    p7 = E.get("post7") or {}
+    c7 = (E.get("change") or {}).get("post7") or {}
+    if c7.get("status") == "map" and p7.get("window"):
+        w = p7["window"]
+        return head + (f"the {pd}-day map" if w[1] == cap else "a longer map") + f" ({date_text(*w)}) has followed"
+    if p7 or c7:
+        return head + "no longer post-storm map was made: this is the only one"
+    if cut and cut <= pb:
+        return head + "the next storm came right after: this " + ("is" if ob.get("cut_state") == "cut" else
+                                                                   "may be") + " the only post-storm map"
+    if cut:
+        return (head + f"a longer map (to {short_date(cut)}, before the next storm) should follow "
+                + in_days(sw.ddiff(cut, pb)))
+    days = sw.ddiff(cap, pb)
+    if days <= 0:
+        mu = int(cfg.get("STORM_MIN_USABLE_DAYS") or 3)
+        return head + f"they took the whole {pd}-day window: " + ("this is the only post-storm map" if p1 >= mu else
+                                                                   "a longer map may follow")
+    return head + f"the {pd}-day map follows {in_days(days)}"
 
 
 def event_inputs(ed, part, base, cfg, basemap, epsg):
@@ -659,13 +814,12 @@ def event_inputs(ed, part, base, cfg, basemap, epsg):
                        f"({date_text(pa, pb)})")
     if part == "post3":
         p1 = len((cs.get("post") or {}).get("usable") or []) or cfg.get("STORM_POST1_USABLE", 3)
-        pd = cfg.get("STORM_POST_DAYS") or 7
-        fp = E.get("first_post") or pa
-        days = sw.ddiff(sw.dadd(fp, pd - 1), pb) if fp and pb else pd - p1
-        when = "in a day or two" if days <= 1 else f"in about {days} days"
-        inp["tag"] = (f"FIRST LOOK: {sw.plural(p1, 'usable day')} after the storm; the {pd}-day map follows {when}")
+        inp["tag"] = first_look_tag(E, cfg, pa, pb, p1)
     else:
         inp["tag"] = None
+    # Google Earth's layer name: which map this is (post3's and post7's are otherwise the same title)
+    inp["kmz_name"] = (inp["title"] + (f" (first look: {date_text(pa, pb)})" if part == "post3" else
+                                       f" (after: {date_text(pa, pb)})") if pa and pb else inp["title"])
     # the waves: the pre window's start to the post window's end; the storm from its observed onset to its end
     inp["waves"] = None
     if a and b and pa and pb:
@@ -676,7 +830,7 @@ def event_inputs(ed, part, base, cfg, basemap, epsg):
         elif sd:
             bands.append(("Storm", sw.date_hour0(sd[0]), sw.date_hour0(sd[1]) + 24))
         bands.append(("After", sw.date_hour0(pa), sw.date_hour0(pb) + 24))
-        inp["waves"] = wave_series(base, cfg, h0, h1, bands)
+        inp["waves"] = wave_series(base, cfg, h0, h1, bands, inp["notes"])
     made = sw.parse_iso(cs.get("utc"))
     tech = Path(cs["png"]).name if cs.get("png") else Path(cs["stem"]).name + ".png"
     inp["footer"] = [intertidal_text(cfg, inp["pre"], np.isfinite(diff)), method_text(rec["headline"]),
@@ -715,6 +869,15 @@ def standalone_inputs(pre, post, out, base, cfg, basemap, epsg, title=None):
         if window_has_blind(a, b) or window_has_blind(info.get("first_date"), info.get("last_date")):
             raise Refused(f"{s.name}: its window {a}..{b} holds the blind check's date ({BLIND})")
         wins[s] = (a, b)
+    (a, b), (pa, pb) = wins[pre], wins[post]
+    extra = []
+    if a and pa:
+        if a > pa and b > pb:
+            # swapped, the page would tell the opposite of what happened (erosion as accretion): refused
+            raise Refused(f"--pre {pre.name} ({a}..{b}) is newer than --post {post.name} ({pa}..{pb}): swap them")
+        if a <= pb and pa <= b:
+            extra.append(f"The before and after maps share dates ({date_text(a, b)} and {date_text(pa, pb)}): a "
+                         "change during the shared days shows only in part, so the numbers understate it.")
     out.mkdir(parents=True, exist_ok=True)
     buf = io.StringIO()
     try:
@@ -734,12 +897,11 @@ def standalone_inputs(pre, post, out, base, cfg, basemap, epsg, title=None):
     sig, _ = dem_change.read_grid(f"{stem}_sig.asc")
     m = LOD_RE.search(text)
     lod = float(m.group(1)) if m else None
-    (a, b), (pa, pb) = wins[pre], wins[post]
     turned = []
     if a and pb:
         flags = sw.pointing_flags(base, sw.drange(a, b) + sw.drange(pa, pb))
         turned = turned_cameras(flags, sw.drange(a, b), sw.drange(pa, pb))
-    rec = summary_record(headline_numbers(diff, sig, h["cellsize"], lod), text, None, turned, None)
+    rec = summary_record(headline_numbers(diff, sig, h["cellsize"], lod), text, None, turned, None, extra)
     pre_full, h_pre = dem_change.read_grid(f"{pre}_dem.asc")
     inp = common_inputs(diff, sig, h, pre_full, h_pre, cfg, base, basemap, rec, epsg)
     site = sw.site_of(cfg)
@@ -748,6 +910,8 @@ def standalone_inputs(pre, post, out, base, cfg, basemap, epsg, title=None):
     inp["subtitle"] = ("Camera survey of the intertidal beach: before (" + (date_text(a, b) if a else pre.name)
                        + ") and after (" + (date_text(pa, pb) if pa else post.name) + ")")
     inp["tag"] = None
+    when = f"{date_text(a, b)} to {date_text(pa, pb)}" if a and pa else f"{pre.name} to {post.name}"
+    inp["kmz_name"] = inp["title"] if (a and pa and not title) else f"{inp['title']} ({when})"
     inp["waves"] = None
     if a and pb and a <= pb:
         h0, h1 = sw.date_hour0(a), sw.date_hour0(pb) + 23
@@ -755,7 +919,7 @@ def standalone_inputs(pre, post, out, base, cfg, basemap, epsg, title=None):
         if sw.date_hour0(pa) > sw.date_hour0(b) + 24:
             bands.append(("Between", sw.date_hour0(b) + 24, sw.date_hour0(pa)))
         bands.append(("After", sw.date_hour0(pa), sw.date_hour0(pb) + 24))
-        inp["waves"] = wave_series(base, cfg, h0, h1, bands)
+        inp["waves"] = wave_series(base, cfg, h0, h1, bands, inp["notes"])
     tz = cfg.get("STORM_TZ")
     inp["footer"] = [intertidal_text(cfg, inp["pre"], np.isfinite(diff)), method_text(rec["headline"]),
                      f"Not rebuilt like for like: {pre.name} and {post.name} are compared as they were built (their "
@@ -935,6 +1099,13 @@ def draw_page(inp, output):
         cmap, norm, bounds = colour_scale(inp["lim"])
         ax.imshow(np.clip(sig, -inp["lim"], inp["lim"]), origin="lower", extent=gext, cmap=cmap, norm=norm,
                   interpolation="nearest", zorder=3)
+        if ok.any():
+            # the outline of the measured area, on the cells' edges (the mask 4 x finer, a zero border)
+            up = 4
+            m_up = np.pad(np.kron(ok.astype(float), np.ones((up, up))), 1, mode="constant")
+            xs = gext[0] + (np.arange(m_up.shape[1]) - 0.5) * c / up
+            ys = gext[2] + (np.arange(m_up.shape[0]) - 0.5) * c / up
+            ax.contour(xs, ys, m_up, levels=[0.5], colors=[MEASURED_EDGE], linewidths=0.9, alpha=0.85, zorder=4)
         ax.set_xlim(ext[0], ext[1])
         ax.set_ylim(ext[2], ext[3])
         ax.set_aspect("equal")
@@ -976,11 +1147,14 @@ def draw_page(inp, output):
         text_at(mx, cb_t + 0.5, "◀ lower: sand lost", fontsize=10, color=INK)
         text_at(mx + cb_w, cb_t + 0.5, "higher: sand gained ▶", fontsize=10, color=INK, ha="right")
         lx = mx + 4.45
+        bg_sample = "#d8cdb4" if mode == "photo" else "#e9e8e3"      # sand on the photo; the pre DEM's mid shading
         entries = [("lost", "Sand lost (beach lower)"), ("gained", "Sand gained (beach higher)"),
                    ("ns", "Measured, no clear change"), ("none", "Not measured (dune, upper beach, water)")]
+        legend_axes = {}
         for i, (k, lab) in enumerate(entries):
             t = m_top + m_h + 0.14 + 0.27 * i
             sx = fig.add_axes(box(lx, t, 0.34, 0.18))
+            legend_axes[k] = sx
             sx.set_xticks([])
             sx.set_yticks([])
             sx.set_xlim(0, 1)
@@ -992,15 +1166,21 @@ def draw_page(inp, output):
                 sx.add_patch(Rectangle((0, 0), 0.5, 1, fc=GAINED[1], ec="none"))
                 sx.add_patch(Rectangle((0.5, 0), 0.5, 1, fc=GAINED[3], ec="none"))
             elif k == "ns":
-                bgc = "#d8cdb4" if mode == "photo" else PRE_SHADE[1]
-                sx.add_patch(Rectangle((0, 0), 1, 1, fc=bgc, ec="none"))
+                # the veil over what is under it on the map (sand on the photo; the pre DEM's shading), outlined
+                sx.add_patch(Rectangle((0, 0), 1, 1, fc=bg_sample, ec="none"))
                 sx.add_patch(Rectangle((0, 0), 1, 1, fc=face, alpha=alpha, ec="none"))
             else:
-                sx.set_facecolor("white")
+                # what the map shows where nothing was measured: the photo itself; or the plain background and the
+                # pre DEM's pale shading (never a white the map does not have)
+                if mode == "photo":
+                    sx.add_patch(Rectangle((0, 0), 1, 1, fc=bg_sample, ec="none"))
+                else:
+                    sx.add_patch(Rectangle((0, 0), 0.5, 1, fc=PLAIN_FACE, ec="none"))
+                    sx.add_patch(Rectangle((0.5, 0), 0.5, 1, fc=bg_sample, ec="none"))
             for s in sx.spines.values():
-                s.set_edgecolor(INK2 if k == "none" else AXIS)
+                s.set_edgecolor(MEASURED_EDGE if k == "ns" else INK2 if k == "none" else AXIS)
                 s.set_linestyle("--" if k == "none" else "-")
-                s.set_linewidth(0.8)
+                s.set_linewidth(0.9 if k == "ns" else 0.8)
             text_at(lx + 0.45, t + 0.005, lab, fontsize=10.5, color=INK)
         for i, ln in enumerate(wrap_px(fig, inp["photo_text"], mw * DPI, 9)[:2]):
             text_at(mx, m_top + m_h + 1.28 + 0.16 * i, ln, fontsize=9, color=INK2)
@@ -1040,8 +1220,12 @@ def draw_page(inp, output):
         # ---- the profile (middle right) ----
         p_top = head_end + 0.05
         text_at(rx, p_top, "The typical beach profile, before and after", fontsize=13, fontweight="bold", color=INK)
+        cap = wrap_px(fig, "Median heights across the measured beach: a change in one stretch of it shows more on "
+                           "the map.", rw * DPI, 9.5)
+        for i, ln in enumerate(cap):
+            text_at(rx, p_top + 0.3 + 0.17 * i, ln, fontsize=9.5, color=INK2)
         pr = inp["profile"]
-        p_ax_top, p_ax_h = p_top + 0.36, 1.55
+        p_ax_top, p_ax_h = p_top + 0.6 + 0.17 * (len(cap) - 1), 1.4
         if len(pr["x"]) >= 2:
             pax = fig.add_axes(box(rx + 0.55, p_ax_top, rw - 0.7, p_ax_h))
             x = np.array(pr["x"])
@@ -1051,17 +1235,20 @@ def draw_page(inp, output):
             pax.plot(x, a_, color=BEFORE_LINE, lw=2, zorder=3)
             pax.plot(x, b_, color=INK, lw=2, zorder=4)
             lo, hi = min(a_.min(), b_.min()), max(a_.max(), b_.max())
-            pax.set_ylim(lo - max(0.1, 0.12 * (hi - lo)), hi + max(0.15, 0.3 * (hi - lo)))
+            same = profile_same_text(pr, s_ok.any())
+            # room under the lowest point for the 'same' label (bottom left), so it never sits on the lines
+            pax.set_ylim(lo - (max(0.3, 0.6 * (hi - lo)) if same else max(0.1, 0.12 * (hi - lo))),
+                         hi + max(0.15, 0.3 * (hi - lo)))
             pax.set_xlim(x.min() - 0.5 * h["cellsize"], x.max() + 0.5 * h["cellsize"])
             # direct labels where the two lines are farthest apart: the higher line's label above it, the
             # other's below (one label where they are the same within a few cm)
             k = int(np.argmax(np.abs(b_ - a_)))
             right = k > 0.65 * (len(x) - 1)
             ha, dx = ("right", -4) if right else ("left", 4)
-            if abs(b_[k] - a_[k]) < 0.03:
-                pax.annotate("Before and after: the same within a few cm", (x[0], max(a_[0], b_[0])),
-                             xytext=(4, 9), textcoords="offset points", ha="left", va="bottom", fontsize=10.5,
-                             fontweight="bold", color=INK, path_effects=halo, zorder=6)
+            if same:
+                # bottom left: empty under a profile falling toward the ocean
+                pax.text(0.02, 0.05, same, transform=pax.transAxes, ha="left", va="bottom", fontsize=10.5,
+                         fontweight="bold", color=INK, path_effects=halo, zorder=6, linespacing=1.3)
             else:
                 up = a_[k] > b_[k]
                 pax.annotate("Before", (x[k], a_[k]), xytext=(dx, 7 if up else -7), textcoords="offset points",
@@ -1138,7 +1325,11 @@ def draw_page(inp, output):
         bb = ax.get_window_extent()
         Hpx = fig.bbox.height
         lay = {"size_px": (int(round(W * DPI)), int(round(H * DPI))), "map_extent": ext,
-               "map_bbox_px": (bb.x0, Hpx - bb.y1, bb.x1, Hpx - bb.y0), "height_in": H, "photo": mode == "photo"}
+               "map_bbox_px": (bb.x0, Hpx - bb.y1, bb.x1, Hpx - bb.y0), "height_in": H, "photo": mode == "photo",
+               "legend_px": {}}
+        for k, sx in legend_axes.items():            # each legend sample's box (x0, top, x1, bottom), px
+            e = sx.get_window_extent()
+            lay["legend_px"][k] = (e.x0, Hpx - e.y1, e.x1, Hpx - e.y0)
         tmp = Path(str(output) + ".part")
         fig.savefig(str(tmp), dpi=DPI, format="png", facecolor="white")
         plt.close(fig)
@@ -1151,27 +1342,36 @@ def draw_page(inp, output):
 # ---------------------------------------------------------------------
 
 def legend_png(lim, title):
+    """Google Earth's legend: the layer's name (which map: first look or 7-day, its dates), the colour bar, the
+    three keys. Taller by the name's lines past two."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     from matplotlib.cm import ScalarMappable
     from matplotlib.patches import Rectangle
     cmap, norm, bounds = colour_scale(lim)
-    fig = plt.figure(figsize=(2.9, 2.2), dpi=100)
+    lines = textwrap.wrap(title, 34)
+    H0 = 2.2                                              # inches below the name's first two lines
+    H = H0 + 0.15 * max(0, len(lines) - 2)
+    fig = plt.figure(figsize=(2.9, H), dpi=100)
+
+    def fy(y):                                            # a height laid out on the 2.2 in legend, from its bottom
+        return y * H0 / H
     fig.patch.set_alpha(0.88)
-    fig.text(0.05, 0.95, "\n".join(textwrap.wrap(title, 34)), fontsize=8.5, fontweight="bold", va="top", color=INK)
-    cax = fig.add_axes([0.07, 0.52, 0.86, 0.09])
+    fig.text(0.05, 1 - 0.05 * H0 / H, "\n".join(lines), fontsize=8.5, fontweight="bold", va="top", color=INK)
+    cax = fig.add_axes([0.07, fy(0.52), 0.86, fy(0.09)])
     sm = ScalarMappable(norm=norm, cmap=cmap)
     sm.set_array([])
     cb = fig.colorbar(sm, cax=cax, orientation="horizontal", ticks=[-lim, 0, lim])
     cb.ax.set_xticklabels([f"−{lim:g}", "0", f"+{lim:g}"])
     cb.ax.tick_params(labelsize=8)
-    fig.text(0.07, 0.66, "change in beach height (m)", fontsize=8, color=INK2)
+    fig.text(0.07, fy(0.66), "change in beach height (m)", fontsize=8, color=INK2)
     for i, (fc, lab) in enumerate(((LOST[2], "sand lost (lower)"), (GAINED[2], "sand gained (higher)"),
                                    (NOT_SIG["photo"][0], "measured, no clear change"))):
         y = 0.27 - 0.1 * i
-        fig.patches.append(Rectangle((0.07, y), 0.06, 0.07, transform=fig.transFigure, fc=fc, ec=AXIS, figure=fig))
-        fig.text(0.16, y + 0.035, lab, fontsize=8, va="center", color=INK)
+        fig.patches.append(Rectangle((0.07, fy(y)), 0.06, fy(0.07), transform=fig.transFigure, fc=fc, ec=AXIS,
+                                     figure=fig))
+        fig.text(0.16, fy(y + 0.035), lab, fontsize=8, va="center", color=INK)
     buf = io.BytesIO()
     fig.savefig(buf, format="png", dpi=100, facecolor=fig.get_facecolor())
     plt.close(fig)
@@ -1211,8 +1411,9 @@ def write_kmz(inp, output):
     rec = inp["rec"]
     t = rec["texts"]
     esc = html.escape
-    name = inp["title"]
-    desc = (f"<b>{esc(name)}</b><br/>{esc(rec['verdict'])}: {esc(rec['verdict_sentence'])}<br/>"
+    name = inp.get("kmz_name") or inp["title"]          # which map: post3's first look, post7's, the windows
+    desc = (f"<b>{esc(name)}</b><br/>" + (f"<b>{esc(inp['tag'])}</b><br/>" if inp.get("tag") else "")
+            + f"{esc(inp['subtitle'])}<br/>{esc(rec['verdict'])}: {esc(rec['verdict_sentence'])}<br/>"
             f"{esc(t['lost'])}<br/>{esc(t['gained'])}<br/>{esc(t['change'])}<br/>{esc(t['share'])}<br/>"
             + "".join(f"<b>Caution:</b> {esc(x)}<br/>" for x in rec["cautions"])
             + f"Red: sand lost (beach lower); blue: sand gained (higher); darker = more (scale ±{lim:g} m); light "
@@ -1286,6 +1487,8 @@ def draw_all(inp):
     out.append(f"{rec['verdict']}: " + "; ".join(rec["in_short"][1:3]))
     for c in rec["cautions"]:
         out.append(f"caution: {c}")
+    for n in inp.get("notes") or []:
+        out.append(f"note: {n}")
     return rc, out
 
 
@@ -1362,6 +1565,8 @@ def main(argv=None):
     ap.add_argument("--part", choices=("post3", "post7"), help="with --event / --event-dir: one part only")
     ap.add_argument("--list", action="store_true", help="the events with change maps")
     ap.add_argument("--basemap", help="the aerial photo's folder (default BASE/basemap)")
+    ap.add_argument("--settings", help="the storm watch's settings file, as its own --settings (default "
+                                       "BASE/storm_watch_settings.conf, after BASE/storm_watch_station.conf)")
     args = ap.parse_args(argv)
     base = Path(args.base).resolve()
     basemap = Path(args.basemap) if args.basemap else base / "basemap"
@@ -1371,9 +1576,12 @@ def main(argv=None):
         return 2
     if args.list:
         return list_events(base)
+    if args.settings and not Path(args.settings).exists():
+        print(f"--settings {args.settings}: no such file")
+        return 2
     try:
         epsg = station_env.geotiff_epsg()
-        cfg = load_cfg(base)
+        cfg = load_cfg(base, args.settings)
         if args.event or args.event_dir:
             if args.event and (is_blind(args.event) or "/" in args.event or args.event.startswith(".")):
                 raise Refused(f"--event {args.event}: not an event id this script reads")
