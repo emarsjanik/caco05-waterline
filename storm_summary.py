@@ -18,7 +18,9 @@ colleague on a phone, and a Google Earth file of the same map:
     within their level of detection under a light gray veil ("measured, no
     clear change"); cells not compared not drawn. A scale bar, a north arrow,
     "OCEAN" seaward of every compared cell (over the photo, never on a blank
-    margin nor on the data), no UTM numbers, a legend in words. North up; the
+    margin nor on the data; turned along the shore of a north-south beach when
+    the photo's sea is too narrow for it level, left off when even that does
+    not fit), no UTM numbers, a legend in words. North up; the
     extent never reaches past the photo's edge (unless the data do): when the
     data's shape cannot fill the landscape panel inside the photo, the panel
     shrinks to it, and a measured area 3 times taller than wide (a long
@@ -65,8 +67,14 @@ the compared intertidal cells only: not a sediment budget. PER METER OF BEACH
 seaward direction; the centers of the compared cells are binned along it in
 stretches of B = max(5 m, 2 cells); L, the measured length of beach, is the
 number of stretches holding a compared cell times B (gaps alongshore are not
-counted); m3/m = the same m3 sums / L, so m3/m x L = m3. They cover only the
-measured intertidal width (the compared area / L): not the whole profile.
+counted); m3/m = the same m3 sums / L, so m3/m x L = m3; the most in one
+stretch is its sum / B (a cell across two stretches shared between them; the
+end cells' outer halves not folded into the end stretches), placed at the
+middle of the stretches within 10 % of it (a long, even change at its middle,
+a peak at the peak; of peaks apart, one of them, never the gap between):
+"north end" (or south, east, west) in the outer thirds of the span from the
+first compared cell to the last, else "middle". They cover only the measured
+intertidal width (the compared area / L): not the whole profile.
 Rounded for reading: m3/m, m3 and m2 to 2 significant figures, heights to
 0.05 m, shares to whole percent.
 
@@ -135,6 +143,7 @@ MAP_MARGIN_M = 20.0                                  # the map: the compared cel
 MIN_MAP_M = 60.0                                     # ... this across
 TALL_RATIO = 3.0                                     # that box this many times taller than wide: a portrait map
 ALONG_BIN_MIN_M = 5.0                                # the alongshore bins of the volumes per meter: max(this, 2 cells)
+NEAR_MAX = 0.9            # the most in one place: placed at the middle of the stretches within 10 % of the largest
 KMZ_UPSAMPLE = 4
 TIMEOUT_S = 300                                      # storm_watch.py's limit on this script's run
 BLIND = sw.BLIND_DATE                                # 2024-10-23: never read, never replayed
@@ -301,8 +310,9 @@ def end_name(vx, vy):
 
 
 def where_along(j, nb, v):
-    """Bin j of nb along the alongshore axis v: 'north end' (the end v points to, or the other one) in the outer
-    thirds of the measured length, else 'middle'."""
+    """Bin j of nb (j may fall between two) along the alongshore axis v: 'north end' (the end v points to, or the
+    other one) in the outer thirds of the nb bins (the span from the first compared cell to the last, gaps
+    included), else 'middle'."""
     f = (j + 0.5) / nb
     if f < 1.0 / 3.0:
         return end_name(-v[0], -v[1]) + " end"
@@ -318,9 +328,11 @@ def per_meter_numbers(diff, sig, hdr, az):
     L, the measured length of beach, = (the bins holding at least one compared cell) x B: a gap alongshore with no
     compared cell is not counted. erosion / accretion = |the significant losses| / the gains x cell area / L (the
     same sums as the m3 of headline_numbers, so m3/m x L = m3), net their difference (signed); the largest loss and
-    gain in any one bin (its sum / B; a cell straddling two bins shared between them by its alongshore width) with
-    its position (m from the along_from end; north / south / east / west end in the outer thirds of the measured
-    length, else middle); the width: the compared area / L."""
+    gain in any one bin (its sum / B; a cell straddling two bins shared between them by its alongshore width, the end
+    cells' outer halves in part-bins of their own) and where (the middle of the bins within NEAR_MAX of the largest
+    when they run on together, else the one of them nearest it: m from the along_from end; north / south / east /
+    west end in the outer thirds of the span from the first compared cell to the last, else middle); the width: the
+    compared area / L."""
     out = dict.fromkeys(PER_M_KEYS)
     ok = np.isfinite(diff)
     if az is None or hdr is None or not ok.any():
@@ -348,18 +360,27 @@ def per_meter_numbers(diff, sig, hdr, az):
                erosion_m3_per_m=round(abs(e_sum) / L, 6), accretion_m3_per_m=round(a_sum / L, 6),
                net_m3_per_m=round((a_sum + e_sum) / L, 6))
     # a bin's sum for the largest loss and gain: each cell shared between the bins its alongshore width covers (on a
-    # beach along the grid's rows, 2 m cells would otherwise put 2 rows in one 5 m bin and 3 in the next: +20 %)
+    # beach along the grid's rows, 2 m cells would otherwise put 2 rows in one 5 m bin and 3 in the next: +20 %).
+    # The bins start at the first cell's center, so the end cells' outer halves hang past the first and last bins:
+    # they go to bins of their own (-1 and nb, a part of a stretch, never the largest unless the change is all
+    # there), not into the end bins (which would then hold 6 m of data over 5 m: +20 % at the start end)
     p = s - s.min()
     half = c * (abs(v[0]) + abs(v[1])) / 2
     j0 = np.floor((p - half) / B).astype(int)
     f0 = np.clip((np.minimum(p + half, (j0 + 1) * B) - (p - half)) / (2 * half), 0.0, 1.0)
-    j0, j1 = np.clip(j0, 0, nb - 1), np.clip(j0 + 1, 0, nb - 1)
+    j0, j1 = j0 + 1, j0 + 2                          # bins -1 .. nb, shifted by one for bincount
     for key, w in (("loss", loss), ("gain", gain)):
-        per_bin = (np.bincount(j0, weights=w * f0, minlength=nb)
-                   + np.bincount(j1, weights=w * (1 - f0), minlength=nb)) * area / B
+        per_bin = (np.bincount(j0, weights=w * f0, minlength=nb + 2)
+                   + np.bincount(j1, weights=w * (1 - f0), minlength=nb + 2)) * area / B
         if per_bin.max() > 0:
-            j = int(np.argmax(per_bin))
-            out[f"max_{key}_m3_per_m"] = round(float(per_bin[j]), 6)
+            # where: the middle of the stretches within 10 % of the largest when they run on together (a long stretch
+            # of about the same change is placed at its middle, not at whichever 5 m the cells' rounding made the
+            # largest), else the one of them nearest that middle (peaks apart: one of the peaks, never between them)
+            near = np.flatnonzero(per_bin >= NEAR_MAX * per_bin.max()) - 1.0          # bins -1 .. nb
+            jm = float(np.median(near))
+            jn = float(near[np.argmin(np.abs(near - jm))])
+            j = min(max(jm if abs(jn - jm) <= 0.5 else jn, 0.0), nb - 1.0)   # an end's overhang: at that end's bin
+            out[f"max_{key}_m3_per_m"] = round(float(per_bin.max()), 6)
             out[f"max_{key}_along_m"] = round((j + 0.5) * B, 1)
             out[f"max_{key}_where"] = where_along(j, nb, v)
     return out
@@ -1221,19 +1242,21 @@ def wrap_px(fig, text, width_px, size, weight="normal"):
     return lines
 
 
-def ocean_spot(ext, ok, h, az, label_wh, inside=None, avoid=()):
+def ocean_spot(ext, ok, h, az, label_wh, inside=None, avoid=(), fallback=True):
     """Where the 'OCEAN' label goes (its center, m): wholly seaward of every compared cell (by a gap), inside the
     map and inside `inside` (the aerial photo: never on a blank margin), clear of the `avoid` boxes (x0, x1, y0, y1:
     the north arrow, the scale bar), as near as it can be to the middle of the room the map has seaward of the data,
-    on the seaward line through the data's center. A map with no such room: clear of the compared cells (by the
-    gap) and seaward of their center. None when neither fits. label_wh: the label's width and height (m)."""
+    on the seaward line through the data's center. A map with no such room (and `fallback`): clear of the compared
+    cells (by the gap) and seaward of their center. None when neither fits. label_wh: the label's box, width and
+    height (m; a label turned on its side: its line height wide, its length tall)."""
     lw, lh = label_wh
     ux, uy = math.sin(math.radians(az)), math.cos(math.radians(az))
     Ec, Nc = cell_centers(h, ok.shape)
     c = h["cellsize"]
     cx, cy = float(Ec[ok].mean()), float(Nc[ok].mean())
     s_max = float(np.max((Ec[ok] - cx) * ux + (Nc[ok] - cy) * uy)) + c / 2 * (abs(ux) + abs(uy))
-    gap, pad = max(2.0, 0.3 * lh), 0.15 * lh
+    line = min(lw, lh)                                       # the label's line height, however it is turned
+    gap, pad = max(2.0, 0.3 * line), 0.15 * line
     b = list(ext)
     if inside is not None:
         b = [max(b[0], inside[0]), min(b[1], inside[1]), max(b[2], inside[2]), min(b[3], inside[3])]
@@ -1247,6 +1270,8 @@ def ocean_spot(ext, ok, h, az, label_wh, inside=None, avoid=()):
     for a0, a1, b0, b1 in avoid:
         free &= ~((X + lw / 2 > a0) & (X - lw / 2 < a1) & (Y + lh / 2 > b0) & (Y - lh / 2 < b1))
     valid = free & (t - lw / 2 * abs(ux) - lh / 2 * abs(uy) >= s_max + gap)
+    if not valid.any() and not fallback:
+        return None
     if not valid.any():
         # no room seaward of all of it: anywhere seaward of the center, clear of every compared cell by the gap
         # (a summed-area table of the compared cells, looked up for each candidate's box)
@@ -1277,7 +1302,7 @@ WAVES_MIN_H = 1.1         # in: the waves panel at its smallest
 def draw_page(inp, output):
     """The page (PNG, ~1600 x 1000 px; taller when the words need it). -> {'size_px', 'map_extent', 'map_bbox_px',
     'height_in', 'photo', 'legend_px', 'layout' ('landscape' or 'portrait'), 'photo_extent', 'ocean' (the label's
-    center and size, m, or None), 'texts' (every text drawn)}."""
+    center and box, m, or None), 'ocean_rotation' (0 level, 90 on its side), 'texts' (every text drawn)}."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.dates as mdates
@@ -1444,18 +1469,25 @@ def draw_page(inp, output):
         ax.text(0.06, 0.865, "N", transform=ax.transAxes, ha="center", va="top", fontsize=12, fontweight="bold",
                 color=INK, path_effects=halo, zorder=8)
         avoid.append((ext[0], ext[0] + 0.06 * span + 20 * mpp, ext[3] - 0.135 * tall - 26 * mpp, ext[3]))
-        ocean = None
+        ocean, ocean_rot = None, None
         if inp["az"] is not None and ok.any():
             col, hal = (("white", INK) if mode == "photo" else (INK2, "white"))
-            for fs in (15, 13, 11):
+            # seaward of every compared cell: level first, a smaller font next; on a beach running more north-south
+            # than east-west (the sea east or west of it) then turned on its side, along the shore, when the sea the
+            # map shows is too narrow for it level. Only then anywhere clear of the data, seaward of its center.
+            tries = [(fs, 0) for fs in (15, 13, 11)]
+            if abs(math.sin(math.radians(inp["az"]))) > abs(math.cos(math.radians(inp["az"]))):
+                tries += [(fs, 90) for fs in (15, 13, 11)]
+            for fallback, (fs, rot) in [(fb, t_) for fb in (False, True) for t_ in tries]:
                 ot = ax.text(0, 0, "OCEAN", ha="center", va="center", fontsize=fs, fontweight="bold", color=col,
-                             zorder=9, path_effects=[patheffects.withStroke(linewidth=3, foreground=hal)])
+                             rotation=rot, zorder=9,
+                             path_effects=[patheffects.withStroke(linewidth=3, foreground=hal)])
                 e = ot.get_window_extent(renderer)
                 wh = ((e.width + 6) * mpp, (e.height + 6) * mpp)
-                spot = ocean_spot(ext, ok, h, inp["az"], wh, pext if mode == "photo" else None, avoid)
+                spot = ocean_spot(ext, ok, h, inp["az"], wh, pext if mode == "photo" else None, avoid, fallback)
                 if spot is not None:
                     ot.set_position(spot)
-                    ocean = (spot[0], spot[1], wh[0], wh[1])
+                    ocean, ocean_rot = (spot[0], spot[1], wh[0], wh[1]), rot
                     break
                 ot.remove()
         for s in ax.spines.values():
@@ -1649,7 +1681,8 @@ def draw_page(inp, output):
         lay = {"size_px": (int(round(W * DPI)), int(round(H * DPI))), "map_extent": ext,
                "map_bbox_px": (bb.x0, Hpx - bb.y1, bb.x1, Hpx - bb.y0), "height_in": H, "photo": mode == "photo",
                "legend_px": {}, "layout": "portrait" if portrait else "landscape", "photo_extent": pext,
-               "ocean": ocean, "texts": [t.get_text() for t in fig.findobj(Text) if t.get_text()]}
+               "ocean": ocean, "ocean_rotation": ocean_rot,
+               "texts": [t.get_text() for t in fig.findobj(Text) if t.get_text()]}
         for k, sx in legend_axes.items():            # each legend sample's box (x0, top, x1, bottom), px
             e = sx.get_window_extent()
             lay["legend_px"][k] = (e.x0, Hpx - e.y1, e.x1, Hpx - e.y0)

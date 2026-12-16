@@ -193,7 +193,8 @@ What it shows:
   `fetch_aerial.py` has fetched one): red = sand lost (beach lower), blue = sand gained (beach higher),
   darker = more; light gray = measured, no clear change; nothing = not measured (dune, upper beach, water).
   The map stays inside the photo (no white margins beside it); a long, narrow strip running north-south
-  gets a tall map with its legend beside it;
+  gets a tall map with its legend beside it. OCEAN is written over the photo's sea, turned along the shore
+  when the sea the photo shows is narrow, and left off when there is no room for it inside the photo;
 - the sand lost and gained per meter of beach, in m3/m (cubic meters per meter of beach), with the totals
   under them (m3 over m2, and dump-truck loads of 10 m3), the net per meter (sand gained or lost), the most
   in one place and where ("1.2 m3/m lost near the north end"), how much the beach dropped where it
@@ -212,11 +213,15 @@ direction of the profile (the same one; `STORM_FACING` when it is set). The meas
 5 m stretches along the beach (two cells long with cells over 2.5 m), and the measured length of beach,
 L, is the number of stretches that hold at least one measured cell times their length: a stretch with no measured cell (a gap
 in the cameras' view) is not counted. m3/m is the m3 total divided by L, so m3/m times L gives the m3 back.
-The "most in one place" is the stretch with the most sand lost (or gained), per meter; "north end" /
-"south end" (or east / west) when it lies in the outer thirds of L, else "middle". These figures cover only
-the measured intertidal width (the page says how many meters across), not the whole beach profile. The
-report email's `IN SHORT:` gives the m3/m first and the totals in parentheses, and its CHANGE lines show
-the m3/m beside each m3.
+The "most in one place" is the stretch with the most sand lost (or gained), per meter (a cell lying across
+two stretches is shared between them, and the end cells' outer halves are not added to the end stretches,
+so a loss spread evenly along the beach reads the same at its ends as in its middle). Where it is: the
+middle of the stretches within 10 % of the most (a long, even change is placed at its middle, a peak at
+the peak, and of two peaks apart one of them, never the gap between); "north end" / "south end" (or
+east / west) when that lies in the outer thirds of the measured stretch of beach, from the first measured
+cell to the last, gaps included, else "middle". These figures cover only the measured intertidal width
+(the page says how many meters across), not the whole beach profile. The report email's `IN SHORT:` gives
+the m3/m first and the totals in parentheses, and its CHANGE lines show the m3/m beside each m3.
 
 Where it is: in the event's folder, next to the technical map,
 

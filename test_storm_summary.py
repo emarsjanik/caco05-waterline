@@ -7,8 +7,8 @@ Plain python3 (no pytest needed on the station; no network):
     python3 test_storm_summary.py [--keep DIR] [--render DIR]
 
 --render DIR also draws the look-at-it pages (erosion, accretion, no photo, a caution banner, no waves, the post3
-first look, a deep cut into a few % of the beach, a narrow view, the real-like 450 m strip with and without a photo)
-into DIR, for a person to read before a change is committed.
+first look, a deep cut into a few % of the beach, a narrow view, the real-like 450 m strip with and without a photo,
+and with a narrow sea) into DIR, for a person to read before a change is committed.
 
 WHAT.
   a. the numbers: the volumes, areas, cell counts and share equal storm_watch.change_numbers' on the same grids
@@ -18,10 +18,11 @@ WHAT.
      limit; the verdicts, and "in places" (a deep cut into ~4 % of the beach is not "little"; noise is).
   a2. per meter of beach (m3/m): L, the measured length of beach, for 450 x 12 m strips running N-S, E-W and
      diagonally, without the alongshore gaps that hold no compared cell, and along STORM_FACING when set; m3/m x L
-     equals the m3 sums; the most in one 5 m stretch and "near the north end" / "in the middle"; 2 significant
-     figures and "none measurable"; the page's tiles, the net, the unit in words once; IN SHORT in m3/m first, the
-     totals in parentheses; storm_watch's CHANGE lines with the m3/m beside each m3; an older record (and an older
-     .json, colour_limit_m) still worded and read.
+     equals the m3 sums; the most in one 5 m stretch (the same at either end as in the middle, and for a uniform
+     loss its mean) and "near the north end" / "in the middle"; 2 significant figures and "none measurable"; the
+     page's tiles, the net, the unit in words once; IN SHORT in m3/m first, the totals in parentheses; storm_watch's
+     CHANGE lines with the m3/m beside each m3; an older record (and an older .json, colour_limit_m) still worded
+     and read.
   b. the beach's direction: seaward found for beaches facing E, W, N and S (principal axes, the pre DEM falling
      seaward), for a round patch (a plane), for a patch longer across the beach than along it (a narrow view: the
      long axis, pointed downhill), and STORM_FACING used instead when set (turned to grid north); the profile falls
@@ -38,7 +39,10 @@ WHAT.
      the profile's "the same" label pointing to the map when the changes are in places; a record without the
      volumes per meter still drawn (page and KMZ); the map's extent inside the photo, and for the real-like strip
      (450 m by 12 m north-south, the photo narrower than the old landscape extent) a portrait map inside the photo
-     with no blank margin and OCEAN over the photo's sea (and over the background without a photo).
+     with no blank margin and OCEAN over the photo's sea (and over the background without a photo); OCEAN never
+     past the photo's edge (turned along the shore when the photo's sea is narrow, left off when it does not fit);
+     the page draws the m3/m headline (caption, tiles, net, the most in one place, the footer's width);
+     STORM_FACING through an event's numbers and storm_watch's own step (its IN SHORT).
   e. the KMZ: a zip with doc.kml first (valid XML: a GroundOverlay with gx:LatLonQuad, a ScreenOverlay legend) and
      PNGs; its corners at the grid's latitude/longitude (geo_utm), see-through where nothing was compared; its
      description in m3/m; the .json's new fields beside the old.
@@ -536,6 +540,37 @@ def per_meter(tmp):
           f"between the stretches, not 2 or 3 rows a stretch) and where: north / south end, east / west end "
           f"({ns['max_loss_m3_per_m']:.3f} {ns['max_loss_where']}, {ns['max_gain_m3_per_m']:.3f} "
           f"{ns['max_gain_where']}; E-W {ew['max_loss_where']}, {ew['max_gain_where']})")
+    # the end stretches: a cut running to either end reads as much as the same cut in the middle, and a uniform loss
+    # as much as its mean (the end cells' outer halves, past the first and last stretch, are not folded into them:
+    # 6 m of data over 5 m would read 7.2 m3/m, "near the south end", for a loss that is the same all along); and a
+    # long, even change is placed at its middle (the whole strip: "in the middle"; its south half: "near the south
+    # end"), not at whichever 5 m stretch the cells' rounding made the largest
+    ends, words = {}, {0.0: ("south end", "north end"), 90.0: ("west end", "east end"), 45.0: ("south end", "north end")}
+    for along in (0.0, 90.0, 45.0, 30.0):
+        ends[along] = {nm: per_m_of(along, plant=((a0, a1, -0.5),))[0]
+                       for nm, a0, a1 in (("start", -300.0, -150.0), ("middle", -20.0, 20.0), ("far", 150.0, 300.0),
+                                          ("all", -300.0, 300.0), ("half", -300.0, 0.0))}
+    tilt = ends.pop(30.0)
+    check(all(abs(r_[k]["max_loss_m3_per_m"] / r_["middle"]["max_loss_m3_per_m"] - 1) < 0.01
+              for r_ in ends.values() for k in ("start", "far", "all"))
+          and all(abs(r_["all"]["max_loss_m3_per_m"] / r_["all"]["erosion_m3_per_m"] - 1) < 0.01 for r_ in ends.values())
+          and all(abs(ends[a]["start"]["max_loss_m3_per_m"] - 6.0) < 0.05 for a in (0.0, 90.0))
+          and all((r_["start"]["max_loss_where"], r_["far"]["max_loss_where"]) == words[a] for a, r_ in ends.items())
+          and ends[0.0]["start"]["max_loss_along_m"] < 75 < 375 < ends[0.0]["far"]["max_loss_along_m"]
+          and all(r_["all"]["max_loss_where"] == "middle" and r_["half"]["max_loss_where"] == words[a][0]
+                  for a, r_ in list(ends.items()) + [(0.0, tilt)])
+          and 150 < ends[0.0]["all"]["max_loss_along_m"] < 300 and ends[0.0]["half"]["max_loss_along_m"] < 150,
+          "a cut running to the south (west) end reads as much as one in the middle or at the north (east) end, "
+          "and a uniform loss as much as its mean, placed 'in the middle' (its south half 'near the south end'; "
+          "also at 30 deg, where the cells' rounding varies the stretches by 5 %) (N-S, E-W, 45 deg: " + "; ".join(
+              f"{a:g} deg {r_['start']['max_loss_m3_per_m']:.2f} / {r_['middle']['max_loss_m3_per_m']:.2f} / "
+              f"{r_['far']['max_loss_m3_per_m']:.2f}, uniform {r_['all']['max_loss_m3_per_m']:.2f} over a mean of "
+              f"{r_['all']['erosion_m3_per_m']:.2f}" for a, r_ in ends.items()) + ")")
+    two, _, _ = per_m_of(0.0, plant=((-300.0, -175.0, -0.5), (175.0, 300.0, -0.5)))
+    check(two["max_loss_where"] in ("south end", "north end") and abs(two["max_loss_m3_per_m"] - 6.0) < 0.05
+          and not 75 < two["max_loss_along_m"] < 375,
+          f"two equal cuts apart, at either end: the most in one place at one of them, never between them "
+          f"({two['max_loss_m3_per_m']:.2f} m3/m {two['max_loss_where']}, at {two['max_loss_along_m']:g} m)")
     mid, _, _ = per_m_of(0.0, plant=((-20.0, 20.0, -0.5),))
     t = ss.headline_texts(mid, ss.verdict_of(mid)[0], plain=True)
     tm = ss.headline_texts(ns, ss.verdict_of(ns)[0], plain=True)
@@ -936,6 +971,23 @@ def test_event(tmp):
     check(lay["photo"] and 1000 <= png_size(Path(tmp) / "p7.png")[1] <= 1100 and lay["layout"] == "landscape"
           and pe[0] <= e[0] and e[1] <= pe[1] and pe[2] <= e[2] and e[3] <= pe[3] and lay["ocean"] is not None,
           f"the post7 page: no tag, about 1000 px tall, a landscape map inside the photo ({lay['size_px']})")
+    tx7 = inp7["rec"]["texts"]
+    drawn = " ".join(lay["texts"]).replace(ss.NBSP, " ")
+    meth = ss.method_text(inp7["rec"]["headline"])
+    i = meth.find("Volumes per meter of beach")
+    vol_sentence = meth[i:].replace(ss.NBSP, " ") if i >= 0 else ""
+    check(all(tx7[k] and tx7[k] in lay["texts"] for k in ("lost_value", "gained_value", "net", "per_m_caption"))
+          and tx7["lost_value"].endswith("m³/m") and tx7["net"].startswith("Net: ")
+          and tx7["per_m_caption"] == "How much sand, in m³/m (cubic meters per meter of beach):"
+          and " ".join(tx7["lost_sub"].replace(ss.NBSP, " ").split()) in drawn
+          and tx7["change"].replace(ss.NBSP, " ") in drawn
+          and "the most in one place: " in tx7["change"]
+          and re.match(r"Volumes per meter of beach cover only the measured intertidal width \(about [\d.]+ m across "
+                       r"here\), not the whole beach profile: not a sediment budget\.$", vol_sentence)
+          and vol_sentence in drawn,
+          f"the page draws the headline in m3/m: the caption with the unit in words, the tiles ({tx7['lost_value']} / "
+          f"{tx7['gained_value']}) and their small lines, the net ({tx7['net']}), the most in one place, and the "
+          f"footer's width ({vol_sentence[:90]})")
     old = {k: v for k, v in inp7["rec"]["headline"].items() if k not in ss.PER_M_KEYS}
     rec_old = ss.summary_record(old, "")
     inp_old = dict(inp7, rec=rec_old, footer=[inp7["footer"][0], ss.method_text(old), inp7["footer"][2]])
@@ -1084,6 +1136,79 @@ def strip_map(tmp):
     check(not lay2["photo"] and lay2["layout"] == "portrait" and oc2 is not None and oc2[0] - oc2[2] / 2 > data[1]
           and e2[0] <= oc2[0] - oc2[2] / 2 and oc2[0] + oc2[2] / 2 <= e2[1],
           "... without a photo: the same portrait map, OCEAN over the background seaward of the data")
+    ocean_in_photo(tmp, data)
+    strip_facing(tmp)
+
+
+def ocean_in_photo(tmp, data):
+    """OCEAN never past the photo's edge, though the map goes past it (the compared cells and their margin do), and
+    turned along the shore when the sea in the photo is too narrow for it level (fetch_aerial.py run with a small
+    --margin)."""
+    print("   OCEAN inside the photo, turned on its side when the sea is narrow")
+    # ocean_spot itself: the map runs 60 m seaward of the strip, the photo only 25 m: the label stays in the photo
+    diff, sig, pre, hdr = strip_grids(0.0)
+    ok = np.isfinite(diff)
+    Ec, Nc = ss.cell_centers(hdr, ok.shape)
+    x1, y0, y1 = Ec[ok].max() + 1, Nc[ok].min() - 1, Nc[ok].max() + 1
+    ext, photo = (x1 - 200, x1 + 60, y0 - 20, y1 + 20), (x1 - 300, x1 + 25, y0 - 50, y1 + 50)
+    free = ss.ocean_spot(ext, ok, hdr, 90.0, (10.0, 4.0))
+    held = ss.ocean_spot(ext, ok, hdr, 90.0, (10.0, 4.0), inside=photo)
+    check(free is not None and held is not None and free[0] + 5 > photo[1] and x1 < held[0] - 5
+          and held[0] + 5 <= photo[1],
+          f"ocean_spot: a map running past the photo's seaward edge puts the label inside the photo, seaward of the "
+          f"data (at {held and round(held[0] - x1)} m from the data's edge; the photo ends at 25 m; "
+          f"{free and round(free[0] - x1)} m without the photo)")
+    got = {}
+    for name, sea in (("strip_sea10", 10.0), ("strip_sea30", 30.0)):
+        bb = (CAM[0] - 80.0, CAM[0] + 72.0 + sea, CAM[1] - 225.0 - 80.0, CAM[1] + 225.0 + 80.0)
+        base = new_base(tmp, name, photo=True, facing=90.0, photo_bbox=bb, photo_off=STRIP_OFF)
+        ed = make_event(base, parts=("post7",), grids=strip_pair(), origin=STRIP0, spread=0.24)
+        inp = ss.event_inputs(ed, "post7", base, ss.load_cfg(base), base / "basemap", EPSG)
+        lay = ss.draw_page(inp, Path(tmp) / f"{name}.png")
+        LAYS.append(lay)
+        got[name] = lay
+    ins = []
+    for name, lay in got.items():
+        oc, pe, e = lay["ocean"], lay["photo_extent"], lay["map_extent"]
+        ins.append(oc is None or (pe[0] <= oc[0] - oc[2] / 2 and oc[0] + oc[2] / 2 <= pe[1]
+                                  and pe[2] <= oc[1] - oc[3] / 2 and oc[1] + oc[3] / 2 <= pe[3]))
+    l10, l30 = got["strip_sea10"], got["strip_sea30"]
+    oc = l30["ocean"]
+    check(all(ins) and l10["map_extent"][1] > l10["photo_extent"][1]
+          and oc is not None and l30["ocean_rotation"] == 90 and oc[3] > 2 * oc[2]
+          and oc[0] - oc[2] / 2 > data[1] and oc[0] + oc[2] / 2 <= min(l30["photo_extent"][1], l30["map_extent"][1]),
+          f"the photo ending 30 m seaward of the strip: OCEAN turned along the shore, over the photo's sea "
+          f"({oc and round(oc[0] - oc[2] / 2 - data[1])}-{oc and round(oc[0] + oc[2] / 2 - data[1])} m from the data's "
+          f"edge); 10 m (the map going past the photo): never one on the blank margin ({l10['ocean']})")
+
+
+def strip_facing(tmp):
+    """STORM_FACING through an event's numbers (event_numbers, storm_watch's call) and storm_watch's own step: the
+    m3/m along the beach it sets, the same as the page's profile."""
+    from types import SimpleNamespace
+    print("   STORM_FACING through the event's numbers and storm_watch's step")
+    base = new_base(tmp, "strip_facing", waves=False)
+    ed = make_event(base, parts=("post7",), grids=strip_pair(), origin=STRIP0, spread=0.24)
+    L = {k: ss.event_numbers(ed, "post7", cfg, EPSG)["headline"]["length_m"]
+         for k, cfg in (("auto", {}), ("east", {"STORM_FACING": 90.0}), ("north", {"STORM_FACING": 0.0}))}
+    notes = []
+    ctx = SimpleNamespace(alerts=False, writes=True, events_dir=ed.parent, base=base, settings_path=None,
+                          cfg={"STORM_FACING": 0.0}, now=datetime(2026, 11, 19, tzinfo=UTC), note=notes.append,
+                          run=lambda argv, log_path=None, timeout=None: (0, ""))
+    E = json.loads((ed / "event.json").read_text())
+    sw.storm_summary_step(ctx, E, "post7")
+    sm = E["change"]["post7"].get("summary") or {}
+    hl = sm.get("headline") or {}
+    ctx.cfg = {}
+    E2 = json.loads((ed / "event.json").read_text())
+    sw.storm_summary_step(ctx, E2, "post7")
+    hl2 = (E2["change"]["post7"].get("summary") or {}).get("headline") or {}
+    check(abs(L["auto"] - 450) <= 5 and L["east"] == L["auto"] and L["north"] <= 20
+          and hl.get("length_m") == L["north"] and hl2.get("length_m") == L["auto"]
+          and f"along {L['north']:g} m of measured beach" in " ".join(sm.get("in_short") or []),
+          f"STORM_FACING sets the axis of the event's m3/m (event_numbers: {L}), and storm_watch's step passes its "
+          f"settings on: its IN SHORT along {hl.get('length_m')} m with a (wrong) north, {hl2.get('length_m')} m "
+          f"without")
 
 
 # ---------------------------------------------------------------------
@@ -1237,8 +1362,8 @@ def render_cases(tmp, outdir):
     """The look-at-it pages: erosion (photo, post7), accretion (photo), no photo (the post DEM narrower than the
     pre: unmeasured shading), a caution banner, no waves, the post3 first look; a deep cut into a few % of the beach
     ("Erosion in places"), a narrow view (the long axis across the beach); the real-like strip (450 m by 12 m,
-    north-south, the photo narrower than a landscape map's extent: a portrait map inside the photo) and the same
-    without a photo."""
+    north-south, the photo narrower than a landscape map's extent: a portrait map inside the photo), the same
+    without a photo, and with the photo ending 30 m seaward of it (OCEAN turned along the shore)."""
     outdir = Path(outdir)
     outdir.mkdir(parents=True, exist_ok=True)
     cases = [("1_erosion", dict(photo=True), dict(parts=("post7",)), "post7"),
@@ -1253,7 +1378,10 @@ def render_cases(tmp, outdir):
              ("9_real_strip", dict(photo=True, facing=90.0, photo_bbox=STRIP_PHOTO, photo_off=STRIP_OFF),
               dict(parts=("post7",), grids=strip_pair(), origin=STRIP0, spread=0.24), "post7"),
              ("10_real_strip_no_photo", dict(), dict(parts=("post7",), grids=strip_pair(), origin=STRIP0,
-                                                     spread=0.24), "post7")]
+                                                     spread=0.24), "post7"),
+             ("11_real_strip_narrow_sea", dict(photo=True, facing=90.0, photo_off=STRIP_OFF,
+                                               photo_bbox=STRIP_PHOTO[:1] + (CAM[0] + 72.0 + 30.0,) + STRIP_PHOTO[2:]),
+              dict(parts=("post7",), grids=strip_pair(), origin=STRIP0, spread=0.24), "post7")]
     for name, bkw, ekw, part in cases:
         base = new_base(Path(tmp) / "render", name, **bkw)
         ed = make_event(base, **ekw)
