@@ -4,22 +4,32 @@ What The Storm Did To The Beach: A One-Page Summary Anyone Can Read
 =====================================================================
 The storm watch (storm_watch.py) maps the change of the intertidal beach,
 pre-storm DEM against post-storm DEM, with dem_change.py: a two-panel map in
-UTM metres and a list of numbers, made for scientists. This script draws ONE
+UTM meters and a list of numbers, made for scientists. This script draws ONE
 plain-language page from the same grids, for a beach manager, the public or a
 colleague on a phone, and a Google Earth file of the same map:
 
   * a MAP of only where the beach measurably changed, over the aerial photo
     fetch_aerial.py keeps in basemap/ (read with dem_aerial.py's own
     find_photo / load_photo / photo_crop), else over a light background with
-    the pre-storm DEM as faint grey shading: red = sand lost (beach lower),
+    the pre-storm DEM as faint gray shading: red = sand lost (beach lower),
     blue = sand gained (beach higher), darker = more, on a symmetric scale
     whose limit is the first of 0.25, 0.5, 0.75, 1, 1.5, 2 m at or above the
-    98th percentile of the coloured cells' change; the cells compared but
-    within their level of detection under a light grey veil ("measured, no
+    98th percentile of the colored cells' change; the cells compared but
+    within their level of detection under a light gray veil ("measured, no
     clear change"); cells not compared not drawn. A scale bar, a north arrow,
-    "OCEAN" on the seaward side, no UTM numbers, a legend in words;
-  * the HEADLINE: the sand lost and gained (m3 over m2, and dump-truck loads
-    of 10 m3), how much the beach dropped where it changed (the median of the
+    "OCEAN" seaward of every compared cell (over the photo, never on a blank
+    margin nor on the data; turned along the shore of a north-south beach when
+    the photo's sea is too narrow for it level, left off when even that does
+    not fit), no UTM numbers, a legend in words. North up; the
+    extent never reaches past the photo's edge (unless the data do): when the
+    data's shape cannot fill the landscape panel inside the photo, the panel
+    shrinks to it, and a measured area 3 times taller than wide (a long
+    north-south strip) gets a tall, portrait map with its key beside it;
+  * the HEADLINE: the sand lost and gained per meter of beach (m3/m, cubic
+    meters per meter of beach), the totals (m3 over m2, and dump-truck loads
+    of 10 m3) under them, the net per meter, the most in one stretch of beach
+    and where (north / south / east / west end, or middle), how much the beach
+    dropped where it changed (the median of the
     erosion cells, and their 5th percentile as "up to": not the raw minimum),
     the share of the measured beach that changed measurably, the level of
     detection, and a verdict ("Mostly erosion", "Mostly accretion", "Mixed:
@@ -52,9 +62,21 @@ colleague on a phone, and a Google Earth file of the same map:
 THE NUMBERS are the change map's own: the volumes and areas are the sums over
 the significant cells of the _sig grid, recomputed from the grids exactly as
 storm_watch.change_numbers does (so they equal change_summary.json's), over
-the compared intertidal cells only: not a sediment budget. Rounded for
-reading: m3 and m2 to 2 significant figures, heights to 0.05 m, shares to
-whole percent.
+the compared intertidal cells only: not a sediment budget. PER METER OF BEACH
+(per_meter_numbers): the alongshore axis is at right angles to the profile's
+seaward direction; the centers of the compared cells are binned along it in
+stretches of B = max(5 m, 2 cells); L, the measured length of beach, is the
+number of stretches holding a compared cell times B (gaps alongshore are not
+counted); m3/m = the same m3 sums / L, so m3/m x L = m3; the most in one
+stretch is its sum / B (a cell across two stretches shared between them; the
+end cells' outer halves not folded into the end stretches), placed at the
+middle of the stretches within 10 % of it (a long, even change at its middle,
+a peak at the peak; of peaks apart, one of them, never the gap between):
+"north end" (or south, east, west) in the outer thirds of the span from the
+first compared cell to the last, else "middle". They cover only the measured
+intertidal width (the compared area / L): not the whole profile.
+Rounded for reading: m3/m, m3 and m2 to 2 significant figures, heights to
+0.05 m, shares to whole percent.
 
 FILES. Storm mode (storm_watch.py runs it after each change map, in a
 subprocess with a timeout; a failure is a NOTE and never stops the event):
@@ -103,7 +125,7 @@ import station_env      # noqa: E402
 import storm_watch as sw  # noqa: E402
 
 PAGE_W_IN, PAGE_H_IN, DPI = 16.0, 10.0, 100         # 1600 x 1000 px (taller only by the tag and a caution banner)
-NICE_LIMITS = (0.25, 0.5, 0.75, 1.0, 1.5, 2.0)      # the colour scale's limit, m
+NICE_LIMITS = (0.25, 0.5, 0.75, 1.0, 1.5, 2.0)      # the color scale's limit, m
 CLASS_STEP = {0.25: 0.05, 0.5: 0.1, 0.75: 0.25, 1.0: 0.2, 1.5: 0.5, 2.0: 0.5}   # its classes, m (round edges)
 NBSP = "\u00a0"                                      # between a number and its unit on the page (never split)
 TRUCK_M3 = 10.0                                      # one dump-truck load
@@ -117,14 +139,17 @@ DOMINANT = 2.0                                       # one side's volume this ma
 ROUND_RATIO = 2.0                                    # principal variances closer than this: no long axis
 FLAT_SLOPE = 0.005                                   # a plane through the pre DEM flatter than this: no downhill
 OWG_LOCK_WAIT_S = 60.0                               # wait this long for owg.sh's lock before reading the waves
-MAP_MARGIN_M = 20.0
-MIN_MAP_M = 60.0
+MAP_MARGIN_M = 20.0                                  # the map: the compared cells with this margin, at least
+MIN_MAP_M = 60.0                                     # ... this across
+TALL_RATIO = 3.0                                     # that box this many times taller than wide: a portrait map
+ALONG_BIN_MIN_M = 5.0                                # the alongshore bins of the volumes per meter: max(this, 2 cells)
+NEAR_MAX = 0.9            # the most in one place: placed at the middle of the stretches within 10 % of the largest
 KMZ_UPSAMPLE = 4
 TIMEOUT_S = 300                                      # storm_watch.py's limit on this script's run
 BLIND = sw.BLIND_DATE                                # 2024-10-23: never read, never replayed
 BLIND_NAMES = (BLIND, BLIND.replace("-", ""))
 
-# ink and surfaces (dem_figure's); colour is only data
+# ink and surfaces (dem_figure's); color is only data
 INK, INK2, MUTED, AXIS, GRID = "#1f1e1c", "#52514e", "#898781", "#c3c2b7", "#e6e5df"
 LOST = ["#f7b0aa", "#ee827b", "#e05452", "#b8302f", "#7d1a1b"]      # red arm, light -> dark (sand lost)
 GAINED = ["#9dc8f7", "#6aabf1", "#338ced", "#1b64be", "#0e3d7e"]    # blue arm, light -> dark (sand gained)
@@ -200,7 +225,7 @@ def half_up(x):
 
 
 def cm_of(x, digits=0):
-    """|x| (m) in centimetres: '6', or with `digits` decimals ('5.8'); at least 1 cm."""
+    """|x| (m) in centimeters: '6', or with `digits` decimals ('5.8'); at least 1 cm."""
     v = 100.0 * abs(float(x))
     if digits:
         return f"{max(v, 0.1):.{digits}f}"
@@ -208,7 +233,7 @@ def cm_of(x, digits=0):
 
 
 def nice_limit(values):
-    """The colour scale's limit: the first of NICE_LIMITS at or above the 98th percentile of |values|."""
+    """The color scale's limit: the first of NICE_LIMITS at or above the 98th percentile of |values|."""
     v = np.abs(np.asarray(values, float))
     v = v[np.isfinite(v)]
     p98 = float(np.percentile(v, 98)) if v.size else 0.0
@@ -233,10 +258,11 @@ def window_has_blind(a, b):
 # the numbers (no plotting: storm_watch.py computes them in its own process)
 # ---------------------------------------------------------------------
 
-def headline_numbers(diff, sig, cell, lod=None):
+def headline_numbers(diff, sig, cell, lod=None, az=None, hdr=None):
     """The headline from the _diff/_sig grids, the sums exactly as storm_watch.change_numbers makes them (so they
     equal change_summary.json's), and the typical / largest drop and rise of the significant cells (median; 95th
-    percentile of the drops = the 5th percentile of the erosion cells' change)."""
+    percentile of the drops = the 5th percentile of the erosion cells' change). With the seaward azimuth `az` and
+    the grids' header `hdr`: also the volumes per meter of beach (per_meter_numbers; None without them)."""
     area = float(cell) ** 2
     ok = np.isfinite(diff)
     n = int(ok.sum())
@@ -254,7 +280,110 @@ def headline_numbers(diff, sig, cell, lod=None):
     h["drop_max_m"] = round(float(np.percentile(drops, 95)), 3) if drops.size else None
     h["rise_typical_m"] = round(float(np.median(rises)), 3) if rises.size else None
     h["rise_max_m"] = round(float(np.percentile(rises, 95)), 3) if rises.size else None
+    h.update(per_meter_numbers(diff, sig, hdr, az) if hdr is not None else dict.fromkeys(PER_M_KEYS))
     return h
+
+
+# the volumes per meter of beach (headline keys; None where they cannot be had: no seaward direction, no grid header,
+# or a record written before them)
+PER_M_KEYS = ("along_deg", "along_from", "bin_m", "length_m", "width_m", "erosion_m3_per_m", "accretion_m3_per_m",
+              "net_m3_per_m", "max_loss_m3_per_m", "max_loss_along_m", "max_loss_where", "max_gain_m3_per_m",
+              "max_gain_along_m", "max_gain_where")
+
+
+def along_axis(az):
+    """The alongshore unit vector (east, north) for the seaward azimuth `az` (deg): at right angles to it, pointing
+    to the beach's northern end (its eastern end when it runs exactly east-west)."""
+    a = math.radians(float(az) + 90.0)
+    vx, vy = math.sin(a), math.cos(a)
+    if vy < -1e-9 or (abs(vy) <= 1e-9 and vx < 0):
+        vx, vy = -vx, -vy
+    return vx, vy
+
+
+def end_name(vx, vy):
+    """The compass word of direction (vx, vy): 'north', 'south', 'east' or 'west' (its larger component; north or
+    south on a tie)."""
+    if abs(vy) >= abs(vx) - 1e-9:
+        return "north" if vy > 0 else "south"
+    return "east" if vx > 0 else "west"
+
+
+def where_along(j, nb, v):
+    """Bin j of nb (j may fall between two) along the alongshore axis v: 'north end' (the end v points to, or the
+    other one) in the outer thirds of the nb bins (the span from the first compared cell to the last, gaps
+    included), else 'middle'."""
+    f = (j + 0.5) / nb
+    if f < 1.0 / 3.0:
+        return end_name(-v[0], -v[1]) + " end"
+    if f > 2.0 / 3.0:
+        return end_name(v[0], v[1]) + " end"
+    return "middle"
+
+
+def per_meter_numbers(diff, sig, hdr, az):
+    """The volumes per meter of beach (m3/m) of the significant-change grid. The alongshore axis is at right angles
+    to the seaward direction `az` (the profile's, seaward_azimuth); the centers of the compared cells (finite in
+    _diff: both DEMs, >= min-count crossings) are projected onto it and binned in stretches of B = max(5 m, 2 cells).
+    L, the measured length of beach, = (the bins holding at least one compared cell) x B: a gap alongshore with no
+    compared cell is not counted. erosion / accretion = |the significant losses| / the gains x cell area / L (the
+    same sums as the m3 of headline_numbers, so m3/m x L = m3), net their difference (signed); the largest loss and
+    gain in any one bin (its sum / B; a cell straddling two bins shared between them by its alongshore width, the end
+    cells' outer halves in part-bins of their own) and where (the middle of the bins within NEAR_MAX of the largest
+    when they run on together, else the one of them nearest it: m from the along_from end; north / south / east /
+    west end in the outer thirds of the span from the first compared cell to the last, else middle); the width: the
+    compared area / L."""
+    out = dict.fromkeys(PER_M_KEYS)
+    ok = np.isfinite(diff)
+    if az is None or hdr is None or not ok.any():
+        return out
+    c = float(hdr["cellsize"])
+    area = c * c
+    B = max(ALONG_BIN_MIN_M, 2.0 * c)
+    Ec, Nc = cell_centers(hdr, diff.shape)
+    v = along_axis(az)
+    s = Ec[ok] * v[0] + Nc[ok] * v[1]
+    k = np.floor((s - s.min()) / B + 1e-9).astype(int)
+    nb = int(k.max()) + 1
+    L = float((np.bincount(k, minlength=nb) > 0).sum()) * B
+    s_ok = np.isfinite(sig)
+    with np.errstate(invalid="ignore"):
+        ero, acc = s_ok & (sig < 0), s_ok & (sig > 0)
+    e_sum, a_sum = float(np.sum(sig[ero])) * area, float(np.sum(sig[acc])) * area     # headline_numbers' sums
+    sk = sig[ok]
+    with np.errstate(invalid="ignore"):
+        loss = np.where(np.isfinite(sk) & (sk < 0), -sk, 0.0)
+        gain = np.where(np.isfinite(sk) & (sk > 0), sk, 0.0)
+    out.update(along_deg=round(math.degrees(math.atan2(v[0], v[1])) % 360, 2),
+               along_from=end_name(-v[0], -v[1]) + " end", bin_m=B, length_m=L,
+               width_m=round(int(ok.sum()) * area / L, 2),
+               erosion_m3_per_m=round(abs(e_sum) / L, 6), accretion_m3_per_m=round(a_sum / L, 6),
+               net_m3_per_m=round((a_sum + e_sum) / L, 6))
+    # a bin's sum for the largest loss and gain: each cell shared between the bins its alongshore width covers (on a
+    # beach along the grid's rows, 2 m cells would otherwise put 2 rows in one 5 m bin and 3 in the next: +20 %).
+    # The bins start at the first cell's center, so the end cells' outer halves hang past the first and last bins:
+    # they go to bins of their own (-1 and nb, a part of a stretch, never the largest unless the change is all
+    # there), not into the end bins (which would then hold 6 m of data over 5 m: +20 % at the start end)
+    p = s - s.min()
+    half = c * (abs(v[0]) + abs(v[1])) / 2
+    j0 = np.floor((p - half) / B).astype(int)
+    f0 = np.clip((np.minimum(p + half, (j0 + 1) * B) - (p - half)) / (2 * half), 0.0, 1.0)
+    j0, j1 = j0 + 1, j0 + 2                          # bins -1 .. nb, shifted by one for bincount
+    for key, w in (("loss", loss), ("gain", gain)):
+        per_bin = (np.bincount(j0, weights=w * f0, minlength=nb + 2)
+                   + np.bincount(j1, weights=w * (1 - f0), minlength=nb + 2)) * area / B
+        if per_bin.max() > 0:
+            # where: the middle of the stretches within 10 % of the largest when they run on together (a long stretch
+            # of about the same change is placed at its middle, not at whichever 5 m the cells' rounding made the
+            # largest), else the one of them nearest that middle (peaks apart: one of the peaks, never between them)
+            near = np.flatnonzero(per_bin >= NEAR_MAX * per_bin.max()) - 1.0          # bins -1 .. nb
+            jm = float(np.median(near))
+            jn = float(near[np.argmin(np.abs(near - jm))])
+            j = min(max(jm if abs(jn - jm) <= 0.5 else jn, 0.0), nb - 1.0)   # an end's overhang: at that end's bin
+            out[f"max_{key}_m3_per_m"] = round(float(per_bin.max()), 6)
+            out[f"max_{key}_along_m"] = round((j + 0.5) * B, 1)
+            out[f"max_{key}_where"] = where_along(j, nb, v)
+    return out
 
 
 LITTLE = ("Little measurable change",
@@ -301,39 +430,100 @@ def verdict_of(h):
     return "Mixed: erosion and accretion", "Sand moved both ways: some parts of the beach are lower, others higher."
 
 
+def fmt_pm(x):
+    """|x| (a volume per meter of beach, m3/m) to 2 significant figures, never in powers of ten: 0.011, 0.24,
+    1.3, 12, 1,200; '0' for none."""
+    v = abs(sig2(x))
+    if v == 0:
+        return "0"
+    if v >= 1:
+        return fmt_num(v)
+    s = f"{v:.{1 - int(math.floor(math.log10(v)))}f}"
+    return s.rstrip("0").rstrip(".") if "." in s else s
+
+
+def has_per_m(h):
+    """Whether a headline holds the volumes per meter of beach (not a record written before them, nor one with no
+    seaward direction)."""
+    return bool(h.get("length_m")) and h.get("erosion_m3_per_m") is not None
+
+
+UNIT_WORDS = "cubic meters per meter of beach"
+
+
 def headline_texts(h, verdict, plain=False):
-    """The headline's sentences: {'lost', 'gained', 'change', 'share'}. plain: ASCII (the email)."""
+    """The headline's sentences: {'lost', 'gained', 'net', 'change', 'share'}, the tiles' values and small lines
+    ('lost_value', 'lost_sub', ...), the caption over the tiles ('per_m_caption') and 'net_sentence'. In m3/m
+    (cubic meters per meter of beach) first, the totals (m3 over m2) beside them; a headline without the volumes per
+    meter (written before them, or no seaward direction) in m3 as before. plain: ASCII (the email)."""
     sp = " " if plain else NBSP
     m3, m2, approx = (" m3", " m2", "about") if plain else (sp + "m³", sp + "m²", "≈")
+    m3m = " m3/m" if plain else sp + "m³/m"
+    minus = "-" if plain else "−"
     e, a = h["erosion"], h["accretion"]
     trucks = abs(e["volume_m3"]) / TRUCK_M3
     k = max(1, half_up(sig2(trucks)))             # whole loads, 2 significant figures: 9.9 -> 10, 123 -> 120, 0.5 -> 1
     t = (f"less than one dump-truck load of 10{m3}" if trucks < 0.5 else
          f"{approx}{sp}{k:,} dump-truck load{'' if k == 1 else 's'} of 10{m3}")
-    out = {"lost": (f"Sand lost: about {fmt_num(e['volume_m3'])}{m3} over {fmt_num(e['area_m2'])}{m2} ({t})"
-                    if e["cells"] else "Sand lost: none measurable"),
-           "gained": (f"Sand gained: about {fmt_num(a['volume_m3'])}{m3} over {fmt_num(a['area_m2'])}{m2}"
-                      if a["cells"] else "Sand gained: none measurable"),
-           "lost_value": f"about {fmt_num(e['volume_m3'])}{m3}" if e["cells"] else "none measurable",
-           "lost_sub": f"over {fmt_num(e['area_m2'])}{m2}\n({t})" if e["cells"] else "",
-           "gained_value": f"about {fmt_num(a['volume_m3'])}{m3}" if a["cells"] else "none measurable",
-           "gained_sub": f"over {fmt_num(a['area_m2'])}{m2}" if a["cells"] else ""}
+    out = {"net": "", "net_sentence": "", "per_m_caption": ""}
+    if has_per_m(h):
+        along = f"along {fmt_num(h['length_m'])}{sp}m of measured beach"
+        words = [f"{UNIT_WORDS}; "]               # the unit in words, once: at the first value
+
+        def first_words():
+            return words.pop() if words else ""
+        tot_e = f"{fmt_num(e['volume_m3'])}{m3} in all over {fmt_num(e['area_m2'])}{m2}"
+        tot_a = f"{fmt_num(a['volume_m3'])}{m3} in all over {fmt_num(a['area_m2'])}{m2}"
+        out.update(lost=(f"Sand lost: about {fmt_pm(h['erosion_m3_per_m'])}{m3m} ({first_words()}{tot_e}, "
+                         f"{t})" if e["cells"] else "Sand lost: none measurable"),
+                   gained=(f"Sand gained: about {fmt_pm(h['accretion_m3_per_m'])}{m3m} ({first_words()}{tot_a})"
+                           if a["cells"] else "Sand gained: none measurable"),
+                   lost_value=f"about {fmt_pm(h['erosion_m3_per_m'])}{m3m}" if e["cells"] else "none measurable",
+                   lost_sub=f"per meter of beach, {along}; {tot_e}\n({t})" if e["cells"] else "",
+                   gained_value=f"about {fmt_pm(h['accretion_m3_per_m'])}{m3m}" if a["cells"] else "none measurable",
+                   gained_sub=f"per meter of beach, {along}; {tot_a}" if a["cells"] else "",
+                   per_m_caption=f"How much sand, in m³/m ({UNIT_WORDS}):")
+        if e["cells"] or a["cells"]:
+            net = h.get("net_m3_per_m") or 0.0
+            out["net"] = ("Net: " + ("+" if net > 0 else minus if net < 0 else "") + fmt_pm(net) + m3m
+                          + (" (sand gained)" if net > 0 else " (sand lost)" if net < 0 else
+                             " (as much sand gained as lost)"))
+            out["net_sentence"] = f"{out['net']}, {along}."
+    else:
+        out.update(lost=(f"Sand lost: about {fmt_num(e['volume_m3'])}{m3} over {fmt_num(e['area_m2'])}{m2} ({t})"
+                         if e["cells"] else "Sand lost: none measurable"),
+                   gained=(f"Sand gained: about {fmt_num(a['volume_m3'])}{m3} over {fmt_num(a['area_m2'])}{m2}"
+                           if a["cells"] else "Sand gained: none measurable"),
+                   lost_value=f"about {fmt_num(e['volume_m3'])}{m3}" if e["cells"] else "none measurable",
+                   lost_sub=f"over {fmt_num(e['area_m2'])}{m2}\n({t})" if e["cells"] else "",
+                   gained_value=f"about {fmt_num(a['volume_m3'])}{m3}" if a["cells"] else "none measurable",
+                   gained_sub=f"over {fmt_num(a['area_m2'])}{m2}" if a["cells"] else "")
 
     def m(x):
         v = fmt_h(x)
         return v.replace("less than ", "less than" + sp) + sp + "m"
+
+    def most(key, word):
+        """'1.2 m3/m lost near the north end' (the largest bin), or None."""
+        v = h.get(f"max_{key}_m3_per_m")
+        if not v or not has_per_m(h):
+            return None
+        w = h.get(f"max_{key}_where") or ""
+        return f"{fmt_pm(v)}{m3m} {word} " + (f"near the {w}" if w.endswith(" end") else "in the middle")
     drop = f"dropped by {m(h['drop_typical_m'])} typically, up to {m(h['drop_max_m'])}" if e["cells"] else None
     rise = f"rose by {m(h['rise_typical_m'])} typically, up to {m(h['rise_max_m'])}" if a["cells"] else None
+    ml, mg = most("loss", "lost"), most("gain", "gained")
     if verdict in ("Mixed: erosion and accretion", IN_PLACES["m"][0]) and drop and rise:
         out["change"] = (f"Where the beach is lower: by {m(h['drop_typical_m'])} typically, up to "
                          f"{m(h['drop_max_m'])}; where it is higher: by {m(h['rise_typical_m'])} typically, up to "
-                         f"{m(h['rise_max_m'])}.")
+                         f"{m(h['rise_max_m'])}" + (f"; the most in one place: {ml}, {mg}" if ml and mg else "")
+                         + ".")
     elif verdict in ("Mostly accretion", IN_PLACES["a"][0]) and rise:
-        out["change"] = f"Where it changed, the beach {rise}."
+        out["change"] = f"Where it changed, the beach {rise}" + (f"; the most in one place: {mg}" if mg else "") + "."
     elif drop and (not rise or abs(e["volume_m3"]) >= abs(a["volume_m3"])):
-        out["change"] = f"Where it changed, the beach {drop}."
+        out["change"] = f"Where it changed, the beach {drop}" + (f"; the most in one place: {ml}" if ml else "") + "."
     elif rise:
-        out["change"] = f"Where it changed, the beach {rise}."
+        out["change"] = f"Where it changed, the beach {rise}" + (f"; the most in one place: {mg}" if mg else "") + "."
     else:
         out["change"] = "No part of the measured beach changed by more than the method can tell apart."
     lod = h.get("lod_median_m")
@@ -391,11 +581,13 @@ def caution_lines(text, setup=None, turned=(), drift=None, lod=None, extra=()):
 
 
 def in_short_lines(h, verdict, sentence, cautions):
-    """The email's IN SHORT lines (plain ASCII): the verdict, the sand lost and gained, the typical / largest
-    lowering, the share that changed, then each caution."""
+    """The email's IN SHORT lines (plain ASCII): the verdict, the sand lost and gained (in m3/m first, the totals in
+    parentheses) and the net, the typical / largest lowering (and the most in one place), the share that changed,
+    then each caution."""
     t = headline_texts(h, verdict, plain=True)
     lines = [f"{verdict}. {sentence}",
-             t["lost"] + "; " + t["gained"][0].lower() + t["gained"][1:] + ".",
+             t["lost"] + "; " + t["gained"][0].lower() + t["gained"][1:] + "."
+             + (" " + t["net_sentence"] if t.get("net_sentence") else ""),
              t["change"], t["share"] + (" Intertidal beach only." if t["share"].endswith(".") else "")]
     lines += [f"CAUTION: {c}" for c in cautions]
     return lines
@@ -452,8 +644,29 @@ def change_text(cdir, cs):
         return "\n".join(cs.get("dem_change_notes") or [])
 
 
-def event_numbers(ed, part):
-    """storm_watch.py's call (in its own process: numbers only): the summary record of an event's change map."""
+def default_epsg():
+    try:
+        return station_env.geotiff_epsg()
+    except Exception:
+        return None
+
+
+def event_pre(ed, part, cs, E):
+    """The pre DEM an event's change map was made against: change_<part>/pre_<a>_<b> (rebuilt like for like), else
+    the event's pre stem. -> (grid, header), or (None, None)."""
+    ed = Path(ed)
+    a, b = (cs.get("pre") or {}).get("window") or [None, None]
+    pre_stem = ed / f"change_{part}" / f"pre_{a}_{b}"
+    if not Path(f"{pre_stem}_dem.asc").exists() and (E.get("pre") or {}).get("stem"):
+        pre_stem = ed / E["pre"]["stem"]
+    if Path(f"{pre_stem}_dem.asc").exists():
+        return dem_change.read_grid(f"{pre_stem}_dem.asc")
+    return None, None
+
+
+def event_numbers(ed, part, cfg=None, epsg=None):
+    """storm_watch.py's call (in its own process: numbers only): the summary record of an event's change map. cfg:
+    the storm watch's settings (STORM_FACING); epsg: the grids' frame (default GEOTIFF_EPSG)."""
     ed = Path(ed)
     cs = change_record(ed, part)
     cdir = ed / f"change_{part}"
@@ -469,7 +682,9 @@ def event_numbers(ed, part):
     post_w = (cs.get("post") or {}).get("window") or []
     turned = turned_cameras(cs.get("pointing"), sw.drange(*pre_w) if len(pre_w) == 2 else [],
                             sw.drange(*post_w) if len(post_w) == 2 else [])
-    rec = summary_record(headline_numbers(diff, sig, h["cellsize"], lod), text, cs.get("setup"), turned,
+    pre_full, h_pre = event_pre(ed, part, cs, read_json(ed / "event.json") or {})
+    _, az, _ = beach_axis(diff, h, pre_full, h_pre, cfg, default_epsg() if epsg is None else epsg)
+    rec = summary_record(headline_numbers(diff, sig, h["cellsize"], lod, az, h), text, cs.get("setup"), turned,
                          cs.get("drift_rebuilt_minus_original_pre_m"))
     return rec
 
@@ -494,7 +709,7 @@ def on_grid(src, hs, hd):
     return out
 
 
-def cell_centres(h, shape):
+def cell_centers(h, shape):
     nr, nc = shape
     c = h["cellsize"]
     return np.meshgrid(h["xllcorner"] + (np.arange(nc) + 0.5) * c, h["yllcorner"] + (np.arange(nr) + 0.5) * c)
@@ -552,7 +767,7 @@ def profile_bins(Ec, Nc, pre, post, az, cell):
     u = (math.sin(math.radians(az)), math.cos(math.radians(az)))
     s = Ec[ok] * u[0] + Nc[ok] * u[1]
     s = s - s.min()
-    k = np.floor(s / cell + 0.5).astype(int)      # centred on the cell rows: a grid-aligned beach puts each row in one bin
+    k = np.floor(s / cell + 0.5).astype(int)      # centered on the cell rows: a grid-aligned beach puts each row in one bin
     xs, a, b, n = [], [], [], []
     for j in range(int(k.max()) + 1):
         m = k == j
@@ -566,7 +781,7 @@ def profile_bins(Ec, Nc, pre, post, az, cell):
 
 def profile_same_text(pr, any_significant):
     """The profile's label when before and after are the same within 3 cm everywhere across the beach, else None.
-    With coloured cells on the map it says that the typical profile hides them (a scarp in one stretch of the beach
+    With colored cells on the map it says that the typical profile hides them (a scarp in one stretch of the beach
     is not 'the same')."""
     a, b = np.asarray(pr["pre"], float), np.asarray(pr["post"], float)
     if not a.size or float(np.max(np.abs(b - a))) >= 0.03:
@@ -682,7 +897,7 @@ def photo_for(basemap, epsg, over):
     except Exception as exc:
         ph, why = None, f"{type(exc).__name__}: {exc}"
     if ph is None:
-        return None, ("No aerial photo on this station (python3 fetch_aerial.py fetches one); the pale grey "
+        return None, ("No aerial photo on this station (python3 fetch_aerial.py fetches one); the pale gray "
                       "shading is the beach before the storm."), why
     rec = ph.get("rec") or {}
     name = rec.get("short") or rec.get("name") or Path(ph["path"]).name
@@ -693,13 +908,22 @@ def photo_for(basemap, epsg, over):
     return ph, text, ""
 
 
+def beach_axis(diff, h, pre_full, h_pre, cfg, epsg):
+    """The pre DEM on the change grid, and the seaward direction of the compared cells (seaward_azimuth: STORM_FACING
+    of cfg when set, else the cells' shape and the pre DEM's slope). -> (pre, azimuth or None, how)."""
+    pre = on_grid(pre_full, h_pre, h) if pre_full is not None else np.full(diff.shape, np.nan)
+    Ec, Nc = cell_centers(h, diff.shape)
+    both = np.isfinite(diff) & np.isfinite(pre)
+    az, how = seaward_azimuth(Ec[both], Nc[both], pre[both], (cfg or {}).get("STORM_FACING"), epsg)
+    return pre, az, how
+
+
 def common_inputs(diff, sig, h, pre_full, h_pre, cfg, base, basemap, rec, epsg):
     """What both modes share: the grids on one frame, the profile, the photo."""
-    pre = on_grid(pre_full, h_pre, h) if pre_full is not None else np.full(diff.shape, np.nan)
+    pre, az, how = beach_axis(diff, h, pre_full, h_pre, cfg, epsg)
     ok = np.isfinite(diff)
-    Ec, Nc = cell_centres(h, diff.shape)
+    Ec, Nc = cell_centers(h, diff.shape)
     both = ok & np.isfinite(pre)
-    az, how = seaward_azimuth(Ec[both], Nc[both], pre[both], cfg.get("STORM_FACING"), epsg)
     post = np.where(both, pre + diff, np.nan)
     prof = profile_bins(Ec, Nc, np.where(both, pre, np.nan), post, az, h["cellsize"])
     c = h["cellsize"]
@@ -728,9 +952,14 @@ def intertidal_text(cfg, pre, ok):
 
 def method_text(h):
     lod = h.get("lod_median_m")
-    return ("How to read it: a cell is coloured only where the change is larger than the method's noise there "
-            "(95 % level of detection" + (f", about {cm_of(lod)} cm here" if lod else "") + "); "
-            "the volumes add up those cells only, over the measured beach: not a sediment budget.")
+    head = ("How to read it: a cell is colored only where the change is larger than the method's noise there "
+            "(95 % level of detection" + (f", about {cm_of(lod)} cm here" if lod else "") + "); ")
+    if not has_per_m(h):
+        return head + "the volumes add up those cells only, over the measured beach: not a sediment budget."
+    return (head + f"the volumes add up those cells only, and per meter of beach they are divided by the "
+            f"{fmt_num(h['length_m'])} m of beach measured (its {h['bin_m']:g} m stretches alongshore that hold "
+            "compared cells). Volumes per meter of beach cover only the measured intertidal width (about "
+            f"{fmt_num(h['width_m'])} m across here), not the whole beach profile: not a sediment budget.")
 
 
 def short_date(d):
@@ -788,15 +1017,10 @@ def event_inputs(ed, part, base, cfg, basemap, epsg):
     stem = ed / cs["stem"]
     diff, h = dem_change.read_grid(f"{stem}_diff.asc")
     sig, _ = dem_change.read_grid(f"{stem}_sig.asc")
-    rec = event_numbers(ed, part)
+    rec = event_numbers(ed, part, cfg, epsg)
     a, b = (cs.get("pre") or {}).get("window") or [None, None]
     pa, pb = (cs.get("post") or {}).get("window") or [None, None]
-    pre_stem = cdir / f"pre_{a}_{b}"
-    if not Path(f"{pre_stem}_dem.asc").exists() and (E.get("pre") or {}).get("stem"):
-        pre_stem = ed / E["pre"]["stem"]
-    pre_full, h_pre = (None, None)
-    if Path(f"{pre_stem}_dem.asc").exists():
-        pre_full, h_pre = dem_change.read_grid(f"{pre_stem}_dem.asc")
+    pre_full, h_pre = event_pre(ed, part, cs, E)
     inp = common_inputs(diff, sig, h, pre_full, h_pre, cfg, base, basemap, rec, epsg)
     tz = cfg.get("STORM_TZ")
     ob = E.get("observed") or {}
@@ -901,8 +1125,9 @@ def standalone_inputs(pre, post, out, base, cfg, basemap, epsg, title=None):
     if a and pb:
         flags = sw.pointing_flags(base, sw.drange(a, b) + sw.drange(pa, pb))
         turned = turned_cameras(flags, sw.drange(a, b), sw.drange(pa, pb))
-    rec = summary_record(headline_numbers(diff, sig, h["cellsize"], lod), text, None, turned, None, extra)
     pre_full, h_pre = dem_change.read_grid(f"{pre}_dem.asc")
+    _, az, _ = beach_axis(diff, h, pre_full, h_pre, cfg, epsg)
+    rec = summary_record(headline_numbers(diff, sig, h["cellsize"], lod, az, h), text, None, turned, None, extra)
     inp = common_inputs(diff, sig, h, pre_full, h_pre, cfg, base, basemap, rec, epsg)
     site = sw.site_of(cfg)
     inp["title"] = title or (f"{site}: how the beach changed, {date_text(a, b)} to {date_text(pa, pb)}"
@@ -936,7 +1161,7 @@ def standalone_inputs(pre, post, out, base, cfg, basemap, epsg, title=None):
 # the page
 # ---------------------------------------------------------------------
 
-def colour_scale(lim):
+def color_scale(lim):
     """(ListedColormap, BoundaryNorm, boundaries): classes of CLASS_STEP a side (3 to 5, round edges), red
     (lower) to blue (higher), light to dark; no class straddles 0."""
     from matplotlib.colors import BoundaryNorm, LinearSegmentedColormap, ListedColormap, to_hex
@@ -950,20 +1175,48 @@ def colour_scale(lim):
     return cmap, BoundaryNorm(b, cmap.N, clip=True), b
 
 
-def map_extent(h, ok, aspect):
-    """The map's extent (x0, x1, y0, y1): the compared cells with a margin, at least MIN_MAP_M, widened or
-    heightened to the panel's aspect (height / width)."""
-    Ec, Nc = cell_centres(h, ok.shape)
+def required_box(h, ok):
+    """The box the map must show (x0, x1, y0, y1): the compared cells with MAP_MARGIN_M around them, at least
+    MIN_MAP_M each way."""
+    Ec, Nc = cell_centers(h, ok.shape)
     c = h["cellsize"]
-    x0, x1 = Ec[ok].min() - c / 2 - MAP_MARGIN_M, Ec[ok].max() + c / 2 + MAP_MARGIN_M
-    y0, y1 = Nc[ok].min() - c / 2 - MAP_MARGIN_M, Nc[ok].max() + c / 2 + MAP_MARGIN_M
-    w, hh = max(x1 - x0, MIN_MAP_M), max(y1 - y0, MIN_MAP_M)
-    if hh / w > aspect:
-        w = hh / aspect
+    b = [Ec[ok].min() - c / 2 - MAP_MARGIN_M, Ec[ok].max() + c / 2 + MAP_MARGIN_M,
+         Nc[ok].min() - c / 2 - MAP_MARGIN_M, Nc[ok].max() + c / 2 + MAP_MARGIN_M]
+    for i in (0, 2):
+        if b[i + 1] - b[i] < MIN_MAP_M:
+            mid = (b[i] + b[i + 1]) / 2
+            b[i], b[i + 1] = mid - MIN_MAP_M / 2, mid + MIN_MAP_M / 2
+    return tuple(float(x) for x in b)
+
+
+def map_frame(R, box_w, box_h, photo_ext=None):
+    """The map's extent and the size of its panel (in): the required box R widened (or heightened) toward the
+    panel's shape, centered on R, but never past the aerial photo's edge (photo_ext; past it only where R itself
+    is), so the map shows no blank margin beside the photo. When R's shape cannot fill the panel inside the photo,
+    the panel shrinks to the extent (north up, one scale both ways): the page's background shows beside it.
+    -> ((x0, x1, y0, y1), width_in, height_in)."""
+    rw, rh = R[1] - R[0], R[3] - R[2]
+    a = box_h / box_w
+    Q = None
+    qw = qh = float("inf")
+    if photo_ext is not None:
+        Q = (min(photo_ext[0], R[0]), max(photo_ext[1], R[1]), min(photo_ext[2], R[2]), max(photo_ext[3], R[3]))
+        qw, qh = Q[1] - Q[0], Q[3] - Q[2]
+    if rh / rw > a:
+        w, hh = min(rh / a, qw), rh
     else:
-        hh = w * aspect
-    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
-    return (cx - w / 2, cx + w / 2, cy - hh / 2, cy + hh / 2)
+        w, hh = rw, min(rw * a, qh)
+
+    def place(lo, hi, size, qlo, qhi):
+        # x0 with [lo, hi] inside [x0, x0 + size] inside [qlo, qhi]: centered on [lo, hi] as far as that allows
+        a_, b_ = hi - size, lo
+        if Q is not None:
+            a_, b_ = max(a_, qlo), min(b_, qhi - size)
+        return min(max((lo + hi) / 2 - size / 2, a_), b_)
+    x0 = place(R[0], R[1], w, *(Q[:2] if Q else (0, 0)))
+    y0 = place(R[2], R[3], hh, *(Q[2:] if Q else (0, 0)))
+    s = min(box_w / w, box_h / hh)
+    return (x0, x0 + w, y0, y0 + hh), w * s, hh * s
 
 
 def wrap_px(fig, text, width_px, size, weight="normal"):
@@ -989,22 +1242,67 @@ def wrap_px(fig, text, width_px, size, weight="normal"):
     return lines
 
 
-def edge_point(ext, cx, cy, az, inset=0.12):
-    """Where a ray from (cx, cy) toward azimuth `az` meets the extent shrunk by `inset` of its size."""
+def ocean_spot(ext, ok, h, az, label_wh, inside=None, avoid=(), fallback=True):
+    """Where the 'OCEAN' label goes (its center, m): wholly seaward of every compared cell (by a gap), inside the
+    map and inside `inside` (the aerial photo: never on a blank margin), clear of the `avoid` boxes (x0, x1, y0, y1:
+    the north arrow, the scale bar), as near as it can be to the middle of the room the map has seaward of the data,
+    on the seaward line through the data's center. A map with no such room (and `fallback`): clear of the compared
+    cells (by the gap) and seaward of their center. None when neither fits. label_wh: the label's box, width and
+    height (m; a label turned on its side: its line height wide, its length tall)."""
+    lw, lh = label_wh
     ux, uy = math.sin(math.radians(az)), math.cos(math.radians(az))
-    w, hh = ext[1] - ext[0], ext[3] - ext[2]
-    bx0, bx1, by0, by1 = ext[0] + inset * w, ext[1] - inset * w, ext[2] + inset * hh, ext[3] - inset * hh
-    ts = []
-    if abs(ux) > 1e-9:
-        ts += [(bx1 - cx) / ux if ux > 0 else (bx0 - cx) / ux]
-    if abs(uy) > 1e-9:
-        ts += [(by1 - cy) / uy if uy > 0 else (by0 - cy) / uy]
-    t = max(0.0, min(ts)) if ts else 0.0
-    return cx + t * ux, cy + t * uy
+    Ec, Nc = cell_centers(h, ok.shape)
+    c = h["cellsize"]
+    cx, cy = float(Ec[ok].mean()), float(Nc[ok].mean())
+    s_max = float(np.max((Ec[ok] - cx) * ux + (Nc[ok] - cy) * uy)) + c / 2 * (abs(ux) + abs(uy))
+    line = min(lw, lh)                                       # the label's line height, however it is turned
+    gap, pad = max(2.0, 0.3 * line), 0.15 * line
+    b = list(ext)
+    if inside is not None:
+        b = [max(b[0], inside[0]), min(b[1], inside[1]), max(b[2], inside[2]), min(b[3], inside[3])]
+    A = (b[0] + lw / 2 + pad, b[1] - lw / 2 - pad, b[2] + lh / 2 + pad, b[3] - lh / 2 - pad)
+    if A[0] > A[1] or A[2] > A[3]:
+        return None
+    X, Y = np.meshgrid(np.linspace(A[0], A[1], 49), np.linspace(A[2], A[3], 49))
+    t = (X - cx) * ux + (Y - cy) * uy
+    perp = -(X - cx) * uy + (Y - cy) * ux
+    free = np.ones(X.shape, bool)
+    for a0, a1, b0, b1 in avoid:
+        free &= ~((X + lw / 2 > a0) & (X - lw / 2 < a1) & (Y + lh / 2 > b0) & (Y - lh / 2 < b1))
+    valid = free & (t - lw / 2 * abs(ux) - lh / 2 * abs(uy) >= s_max + gap)
+    if not valid.any() and not fallback:
+        return None
+    if not valid.any():
+        # no room seaward of all of it: anywhere seaward of the center, clear of every compared cell by the gap
+        # (a summed-area table of the compared cells, looked up for each candidate's box)
+        sat = np.zeros((ok.shape[0] + 1, ok.shape[1] + 1))
+        sat[1:, 1:] = np.cumsum(np.cumsum(ok, 0), 1)
+
+        def idx(v, o, n):
+            return np.clip(np.floor((v - o) / c).astype(int), 0, n)
+        c0 = idx(X - lw / 2 - gap, h["xllcorner"], ok.shape[1])
+        c1 = idx(X + lw / 2 + gap, h["xllcorner"], ok.shape[1] - 1) + 1
+        r0 = idx(Y - lh / 2 - gap, h["yllcorner"], ok.shape[0])
+        r1 = idx(Y + lh / 2 + gap, h["yllcorner"], ok.shape[0] - 1) + 1
+        hits = sat[r1, c1] - sat[r0, c1] - sat[r1, c0] + sat[r0, c0]
+        valid = free & (t > 0) & (hits == 0)
+        if not valid.any():
+            return None
+    target = (t[valid].min() + t[valid].max()) / 2
+    score = np.where(valid, perp ** 2 + (t - target) ** 2, np.inf)
+    i = int(np.argmin(score))
+    return float(X.flat[i]), float(Y.flat[i])
+
+
+PORT_MAP_W = 3.6          # in: the widest a portrait map is (its key beside it)
+KEY_H = 1.45              # in: a landscape map's key under it (the color bar, the legend, the photo's words)
+WAVES_MIN_H = 1.1         # in: the waves panel at its smallest
 
 
 def draw_page(inp, output):
-    """The page (PNG, ~1600 x 1000 px). -> {'size_px', 'map_extent', 'map_bbox_px', 'height_in'}."""
+    """The page (PNG, ~1600 x 1000 px; taller when the words need it). -> {'size_px', 'map_extent', 'map_bbox_px',
+    'height_in', 'photo', 'legend_px', 'layout' ('landscape' or 'portrait'), 'photo_extent', 'ocean' (the label's
+    center and box, m, or None), 'ocean_rotation' (0 level, 90 on its side), 'texts' (every text drawn)}."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.dates as mdates
@@ -1013,6 +1311,7 @@ def draw_page(inp, output):
     from matplotlib.cm import ScalarMappable
     from matplotlib.colors import LinearSegmentedColormap, ListedColormap
     from matplotlib.patches import FancyBboxPatch, Rectangle
+    from matplotlib.text import Text
     import dem_aerial
 
     rec, h, diff, sig = inp["rec"], inp["h"], inp["diff"], inp["sig"]
@@ -1025,6 +1324,7 @@ def draw_page(inp, output):
     with plt.rc_context({"font.size": 10, "axes.edgecolor": AXIS, "axes.labelcolor": INK2, "xtick.color": INK2,
                          "ytick.color": INK2, "text.color": INK, "axes.linewidth": 0.8}):
         fig = plt.figure(figsize=(W, PAGE_H_IN), dpi=DPI, facecolor="white")
+        renderer = fig.canvas.get_renderer()
         # the heights the text needs, measured: the tag, the banner, the footer
         ban_lines = []
         for c in cautions:
@@ -1037,7 +1337,37 @@ def draw_page(inp, output):
         ban_h = (0.42 + 0.215 * len(ban_lines)) if ban_lines else 0.0
         foot_h = 0.17 * len(foot_lines) + 0.15
         top = 1.0 + tag_h + (ban_h + 0.12 if ban_h else 0.0)          # content starts here (in from the top)
-        H = max(PAGE_H_IN, top + 8.05 + foot_h)        # the left column: map, colour bar, legend, photo words
+
+        # the right column's words, measured first: the page grows (its map with it) when they need the room
+        rx, rw = 9.05, 6.6
+        tile_w = rw / 2 - 0.1
+        v_lines = wrap_px(fig, rec["verdict_sentence"], rw * DPI, 11.5)
+        caption = texts.get("per_m_caption") or ""
+        tiles = [("Sand lost", texts["lost_value"], texts["lost_sub"], LOST[2]),
+                 ("Sand gained", texts["gained_value"], texts["gained_sub"], GAINED[2])]
+        subs = [wrap_px(fig, sub, tile_w * DPI, 10) if sub else [] for _, _, sub, _ in tiles]
+        net = texts.get("net") or ""
+        para = [wrap_px(fig, s_, rw * DPI, 12) for s_ in (texts["change"], texts["share"])]
+        r = {"sentence": 0.45}
+        y = 0.45 + 0.21 * len(v_lines) + 0.1
+        if caption:
+            r["caption"], y = y, y + 0.27
+        r["tiles"] = y
+        y = y + 0.72 + 0.175 * max(len(s) for s in subs) + 0.1
+        if net:
+            r["net"], y = y, y + 0.32
+        r["para"] = y
+        y += sum(0.225 * len(p) + 0.08 for p in para)
+        head_end = top + max(y, 2.9)
+        prof_cap = wrap_px(fig, "Median heights across the measured beach: a change in one stretch of it shows more "
+                                "on the map.", rw * DPI, 9.5)
+        p_top = head_end + 0.05
+        p_ax_top, p_ax_h = p_top + 0.6 + 0.17 * (len(prof_cap) - 1), 1.3
+        w_top = p_ax_top + p_ax_h + 0.62
+        w_ax_top = w_top + 0.36
+        left_need = top + 8.05 + foot_h               # the left column: map, color bar, legend, photo words
+        H = max(PAGE_H_IN, left_need, w_ax_top + WAVES_MIN_H + 0.7 + foot_h)
+        m_h = 5.6 + (H - max(PAGE_H_IN, left_need))
         fig.set_size_inches(W, H)
 
         def box(x, t, w, hh):
@@ -1063,21 +1393,27 @@ def draw_page(inp, output):
             for i, ln in enumerate(ban_lines):
                 text_at(0.5, t0 + 0.38 + 0.215 * i, ln, fontsize=11, color=INK)
 
-        # ---- the map (left) ----
+        # ---- the map (left): landscape, its key under it; portrait (a tall measured area), its key beside it ----
         mx, mw = 0.35, 8.05
         text_at(mx, top + 0.02, "Where the beach changed", fontsize=14, fontweight="bold", color=INK)
-        text_at(mx, top + 0.32, "Coloured only where the change is larger than the method's noise", fontsize=10.5,
+        text_at(mx, top + 0.32, "Colored only where the change is larger than the method's noise", fontsize=10.5,
                 color=INK2)
-        m_top, m_h = top + 0.62, 5.6
-        ax = fig.add_axes(box(mx, m_top, mw, m_h))
-        ext = map_extent(h, ok, m_h / mw) if ok.any() else (0, 1, 0, 1)
+        m_top = top + 0.62
         photo = inp["photo"]
+        pext = dem_aerial.photo_extent(photo) if photo is not None else None
+        if ok.any():
+            R = required_box(h, ok)
+            portrait = (R[3] - R[2]) >= TALL_RATIO * (R[1] - R[0])
+            ext, bw, bh = map_frame(R, PORT_MAP_W if portrait else mw, m_h + KEY_H if portrait else m_h, pext)
+        else:
+            portrait, ext, bw, bh = False, (0.0, 1.0, 0.0, 1.0), mw, m_h
+        ax = fig.add_axes(box(mx, m_top, bw, bh))
         mode = "photo" if photo is not None else "plain"
         ax.set_facecolor(PLAIN_FACE)
         c = h["cellsize"]
         gext = (h["xllcorner"], h["xllcorner"] + diff.shape[1] * c, h["yllcorner"], h["yllcorner"] + diff.shape[0] * c)
         if photo is not None:
-            crop, pe = dem_aerial.photo_crop(photo, ext, int(mw * DPI * 2))
+            crop, pe = dem_aerial.photo_crop(photo, ext, int(bw * DPI * 2))
             if crop is not None:
                 washed = (0.8 * crop.astype(float) + 0.2 * 255).astype(np.uint8)
                 ax.imshow(washed, extent=pe, origin="upper", interpolation="bilinear", zorder=1)
@@ -1088,7 +1424,7 @@ def draw_page(inp, output):
             fin = np.isfinite(pf)
             if fin.any():
                 lo, hi = np.percentile(pf[fin], [2, 98])
-                cm = LinearSegmentedColormap.from_list("pre_grey", list(PRE_SHADE))
+                cm = LinearSegmentedColormap.from_list("pre_gray", list(PRE_SHADE))
                 cp = hp["cellsize"]
                 ax.imshow(pf, origin="lower", cmap=cm, vmin=lo, vmax=max(hi, lo + 0.1), interpolation="nearest",
                           extent=(hp["xllcorner"], hp["xllcorner"] + pf.shape[1] * cp, hp["yllcorner"],
@@ -1096,7 +1432,7 @@ def draw_page(inp, output):
         face, alpha = NOT_SIG[mode]
         ax.imshow(np.where(ok & ~s_ok, 1.0, np.nan), origin="lower", extent=gext, cmap=ListedColormap([face]),
                   vmin=0, vmax=1, alpha=alpha, interpolation="nearest", zorder=2)
-        cmap, norm, bounds = colour_scale(inp["lim"])
+        cmap, norm, bounds = color_scale(inp["lim"])
         ax.imshow(np.clip(sig, -inp["lim"], inp["lim"]), origin="lower", extent=gext, cmap=cmap, norm=norm,
                   interpolation="nearest", zorder=3)
         if ok.any():
@@ -1108,51 +1444,82 @@ def draw_page(inp, output):
             ax.contour(xs, ys, m_up, levels=[0.5], colors=[MEASURED_EDGE], linewidths=0.9, alpha=0.85, zorder=4)
         ax.set_xlim(ext[0], ext[1])
         ax.set_ylim(ext[2], ext[3])
-        ax.set_aspect("equal")
+        ax.set_aspect("equal", adjustable="box", anchor="NW")
         ax.set_xticks([])
         ax.set_yticks([])
+        span, tall = ext[1] - ext[0], ext[3] - ext[2]
+        mpp = span / (bw * DPI)                                      # m per pixel on the map
+        avoid = []
         if not s_ok.any():
-            ax.text(0.5, 0.5, "No cell changed by more than the method can tell apart", transform=ax.transAxes,
-                    ha="center", va="center", fontsize=12, color=INK, path_effects=halo, zorder=8)
-        span = ext[1] - ext[0]
+            msg = "\n".join(wrap_px(fig, "No cell changed by more than the method can tell apart", 0.9 * bw * DPI, 12))
+            mt = ax.text(0.5, 0.5, msg, transform=ax.transAxes, ha="center", va="center", fontsize=12, color=INK,
+                         path_effects=halo, zorder=8)
+            e = mt.get_window_extent(renderer)
+            avoid.append((ext[0] + span / 2 - e.width * mpp / 2, ext[0] + span / 2 + e.width * mpp / 2,
+                          ext[2] + tall / 2 - e.height * mpp / 2, ext[2] + tall / 2 + e.height * mpp / 2))
         L = dem_aerial.nice_length(span / 6)
-        bx, by = ext[0] + 0.05 * span, ext[2] + 0.04 * (ext[3] - ext[2])
+        bx, by = ext[0] + 0.05 * span, ext[2] + 0.04 * tall
         ax.plot([bx, bx + L], [by, by], color=INK, lw=4, solid_capstyle="butt", zorder=8,
                 path_effects=[patheffects.withStroke(linewidth=7, foreground="white")])
-        ax.text(bx + L / 2, by + 0.015 * (ext[3] - ext[2]), f"{L:g} m", ha="center", va="bottom", fontsize=10.5,
+        ax.text(bx + L / 2, by + 0.015 * tall, f"{L:g} m", ha="center", va="bottom", fontsize=10.5,
                 fontweight="bold", color=INK, zorder=8, path_effects=halo)
+        avoid.append((bx - 8 * mpp, bx + L + 8 * mpp, ext[2], by + 0.015 * tall + 24 * mpp))
         ax.annotate("", xy=(0.06, 0.97), xytext=(0.06, 0.88), xycoords="axes fraction",
                     arrowprops=dict(arrowstyle="-|>", color=INK, lw=1.8, mutation_scale=16), zorder=8)
         ax.text(0.06, 0.865, "N", transform=ax.transAxes, ha="center", va="top", fontsize=12, fontweight="bold",
                 color=INK, path_effects=halo, zorder=8)
+        avoid.append((ext[0], ext[0] + 0.06 * span + 20 * mpp, ext[3] - 0.135 * tall - 26 * mpp, ext[3]))
+        ocean, ocean_rot = None, None
         if inp["az"] is not None and ok.any():
-            Ec, Nc = cell_centres(h, diff.shape)
-            ox, oy = edge_point(ext, float(Ec[ok].mean()), float(Nc[ok].mean()), inp["az"])
             col, hal = (("white", INK) if mode == "photo" else (INK2, "white"))
-            ax.text(ox, oy, "OCEAN", ha="center", va="center", fontsize=15, fontweight="bold", color=col,
-                    zorder=9, path_effects=[patheffects.withStroke(linewidth=3, foreground=hal)])
+            # seaward of every compared cell: level first, a smaller font next; on a beach running more north-south
+            # than east-west (the sea east or west of it) then turned on its side, along the shore, when the sea the
+            # map shows is too narrow for it level. Only then anywhere clear of the data, seaward of its center.
+            tries = [(fs, 0) for fs in (15, 13, 11)]
+            if abs(math.sin(math.radians(inp["az"]))) > abs(math.cos(math.radians(inp["az"]))):
+                tries += [(fs, 90) for fs in (15, 13, 11)]
+            for fallback, (fs, rot) in [(fb, t_) for fb in (False, True) for t_ in tries]:
+                ot = ax.text(0, 0, "OCEAN", ha="center", va="center", fontsize=fs, fontweight="bold", color=col,
+                             rotation=rot, zorder=9,
+                             path_effects=[patheffects.withStroke(linewidth=3, foreground=hal)])
+                e = ot.get_window_extent(renderer)
+                wh = ((e.width + 6) * mpp, (e.height + 6) * mpp)
+                spot = ocean_spot(ext, ok, h, inp["az"], wh, pext if mode == "photo" else None, avoid, fallback)
+                if spot is not None:
+                    ot.set_position(spot)
+                    ocean, ocean_rot = (spot[0], spot[1], wh[0], wh[1]), rot
+                    break
+                ot.remove()
         for s in ax.spines.values():
             s.set_edgecolor(AXIS)
-        # under the map: the colour bar (left), the legend in words (right), the background's words
-        cb_t = m_top + m_h + 0.42
-        text_at(mx, cb_t - 0.3, "change in beach height (m)", fontsize=10.5, fontweight="bold", color=INK)
-        cb_w = 3.9
-        cax = fig.add_axes(box(mx, cb_t, cb_w, 0.2))
+
+        # the map's key: the color bar, the legend in words, the background's words
+        if portrait:
+            kx, kw, kt = mx + bw + 0.45, mw - bw - 0.45, m_top
+            cb_x, cb_t, cb_w = kx, kt + 0.3, min(3.9, kw - 0.1)
+            lx, l_t = kx, kt + 1.22
+            wx, w_t, w_w, w_n = kx, kt + 1.22 + 4 * 0.27 + 0.2, kw, 4
+        else:
+            kt = m_top + bh
+            cb_x, cb_t, cb_w = mx, kt + 0.42, 3.9
+            lx, l_t = mx + 4.45, kt + 0.14
+            wx, w_t, w_w, w_n = mx, kt + 1.28, mw, 2
+        text_at(cb_x, cb_t - 0.3, "change in beach height (m)", fontsize=10.5, fontweight="bold", color=INK)
+        cax = fig.add_axes(box(cb_x, cb_t, cb_w, 0.2))
         sm = ScalarMappable(norm=norm, cmap=cmap)
         sm.set_array([])
         cb = fig.colorbar(sm, cax=cax, orientation="horizontal", ticks=bounds)
         cb.ax.set_xticklabels([("+" if t > 1e-9 else "") + f"{round(t, 2):g}".replace("-", "−") for t in bounds])
         cb.outline.set_visible(False)
         cb.ax.tick_params(labelsize=8.5, length=2)
-        text_at(mx, cb_t + 0.5, "◀ lower: sand lost", fontsize=10, color=INK)
-        text_at(mx + cb_w, cb_t + 0.5, "higher: sand gained ▶", fontsize=10, color=INK, ha="right")
-        lx = mx + 4.45
+        text_at(cb_x, cb_t + 0.5, "◀ lower: sand lost", fontsize=10, color=INK)
+        text_at(cb_x + cb_w, cb_t + 0.5, "higher: sand gained ▶", fontsize=10, color=INK, ha="right")
         bg_sample = "#d8cdb4" if mode == "photo" else "#e9e8e3"      # sand on the photo; the pre DEM's mid shading
         entries = [("lost", "Sand lost (beach lower)"), ("gained", "Sand gained (beach higher)"),
                    ("ns", "Measured, no clear change"), ("none", "Not measured (dune, upper beach, water)")]
         legend_axes = {}
         for i, (k, lab) in enumerate(entries):
-            t = m_top + m_h + 0.14 + 0.27 * i
+            t = l_t + 0.27 * i
             sx = fig.add_axes(box(lx, t, 0.34, 0.18))
             legend_axes[k] = sx
             sx.set_xticks([])
@@ -1182,50 +1549,39 @@ def draw_page(inp, output):
                 s.set_linestyle("--" if k == "none" else "-")
                 s.set_linewidth(0.9 if k == "ns" else 0.8)
             text_at(lx + 0.45, t + 0.005, lab, fontsize=10.5, color=INK)
-        for i, ln in enumerate(wrap_px(fig, inp["photo_text"], mw * DPI, 9)[:2]):
-            text_at(mx, m_top + m_h + 1.28 + 0.16 * i, ln, fontsize=9, color=INK2)
+        for i, ln in enumerate(wrap_px(fig, inp["photo_text"], w_w * DPI, 9)[:w_n]):
+            text_at(wx, w_t + 0.16 * i, ln, fontsize=9, color=INK2)
 
         # ---- the headline (top right) ----
-        rx, rw = 9.05, 6.6
         verdict = rec["verdict"] + (" (see the caution above)" if cautions else "")
         text_at(rx, top + 0.0, verdict, fontsize=20 if not cautions else 17, fontweight="bold", color=INK)
-        y = top + 0.45
-        for ln in wrap_px(fig, rec["verdict_sentence"], rw * DPI, 11.5):
-            text_at(rx, y, ln, fontsize=11.5, color=INK2)
-            y += 0.21
-        y += 0.12
-        tile_w = rw / 2 - 0.1
-        tile_bottom = y
-        for j, (lab, val, sub, colr) in enumerate((("Sand lost", texts["lost_value"], texts["lost_sub"], LOST[2]),
-                                                    ("Sand gained", texts["gained_value"], texts["gained_sub"],
-                                                     GAINED[2]))):
+        for i, ln in enumerate(v_lines):
+            text_at(rx, top + r["sentence"] + 0.21 * i, ln, fontsize=11.5, color=INK2)
+        if caption:
+            text_at(rx, top + r["caption"], caption, fontsize=10.5, color=INK2)
+        y = top + r["tiles"]
+        for j, ((lab, val, _, colr), sub) in enumerate(zip(tiles, subs)):
             tx = rx + j * (tile_w + 0.2)
             fig.patches.append(Rectangle((tx / W, 1 - (y + 0.2) / H), 0.17 / W, 0.17 / H, transform=fig.transFigure,
                                          fc=colr, ec="none", figure=fig))
             text_at(tx + 0.26, y + 0.0, lab, fontsize=12, fontweight="bold", color=INK2)
-            text_at(tx, y + 0.3, val, fontsize=22, fontweight="bold", color=INK)
-            yy = y + 0.78
-            for ln in wrap_px(fig, sub, tile_w * DPI, 10.5):
-                text_at(tx, yy, ln, fontsize=10.5, color=INK2)
-                yy += 0.19
-            tile_bottom = max(tile_bottom, yy)
-        y = tile_bottom + 0.14
-        for s_ in (texts["change"], texts["share"]):
-            for ln in wrap_px(fig, s_, rw * DPI, 12):
+            text_at(tx, y + 0.28, val, fontsize=22, fontweight="bold", color=INK)
+            for i, ln in enumerate(sub):
+                text_at(tx, y + 0.72 + 0.175 * i, ln, fontsize=10, color=INK2)
+        if net:
+            text_at(rx, top + r["net"], net, fontsize=12, fontweight="bold", color=INK)
+        y = top + r["para"]
+        for p in para:
+            for ln in p:
                 text_at(rx, y, ln, fontsize=12, color=INK)
                 y += 0.225
             y += 0.08
-        head_end = max(y, top + 2.9)
 
         # ---- the profile (middle right) ----
-        p_top = head_end + 0.05
         text_at(rx, p_top, "The typical beach profile, before and after", fontsize=13, fontweight="bold", color=INK)
-        cap = wrap_px(fig, "Median heights across the measured beach: a change in one stretch of it shows more on "
-                           "the map.", rw * DPI, 9.5)
-        for i, ln in enumerate(cap):
+        for i, ln in enumerate(prof_cap):
             text_at(rx, p_top + 0.3 + 0.17 * i, ln, fontsize=9.5, color=INK2)
         pr = inp["profile"]
-        p_ax_top, p_ax_h = p_top + 0.6 + 0.17 * (len(cap) - 1), 1.4
         if len(pr["x"]) >= 2:
             pax = fig.add_axes(box(rx + 0.55, p_ax_top, rw - 0.7, p_ax_h))
             x = np.array(pr["x"])
@@ -1272,12 +1628,10 @@ def draw_page(inp, output):
                 text_at(rx, p_ax_top + 0.3 + 0.21 * i, ln, fontsize=11.5, color=INK2)
 
         # ---- the waves (bottom right) ----
-        w_top = p_ax_top + p_ax_h + 0.62
         wv = inp.get("waves")
         text_at(rx, w_top, "The waves" + (f" (near the beach, hourly; times {wv['tz']})" if wv else ""), fontsize=13,
                 fontweight="bold", color=INK)
-        w_ax_top = w_top + 0.36
-        w_ax_h = max(1.2, (H - foot_h - 0.55) - w_ax_top - 0.15)
+        w_ax_h = max(WAVES_MIN_H, (H - foot_h - 0.55) - w_ax_top - 0.15)
         if wv:
             wax = fig.add_axes(box(rx + 0.55, w_ax_top, rw - 0.7, w_ax_h))
             t, hs = wv["t"], wv["hs"]
@@ -1326,7 +1680,9 @@ def draw_page(inp, output):
         Hpx = fig.bbox.height
         lay = {"size_px": (int(round(W * DPI)), int(round(H * DPI))), "map_extent": ext,
                "map_bbox_px": (bb.x0, Hpx - bb.y1, bb.x1, Hpx - bb.y0), "height_in": H, "photo": mode == "photo",
-               "legend_px": {}}
+               "legend_px": {}, "layout": "portrait" if portrait else "landscape", "photo_extent": pext,
+               "ocean": ocean, "ocean_rotation": ocean_rot,
+               "texts": [t.get_text() for t in fig.findobj(Text) if t.get_text()]}
         for k, sx in legend_axes.items():            # each legend sample's box (x0, top, x1, bottom), px
             e = sx.get_window_extent()
             lay["legend_px"][k] = (e.x0, Hpx - e.y1, e.x1, Hpx - e.y0)
@@ -1341,15 +1697,15 @@ def draw_page(inp, output):
 # the Google Earth file
 # ---------------------------------------------------------------------
 
-def legend_png(lim, title):
-    """Google Earth's legend: the layer's name (which map: first look or 7-day, its dates), the colour bar, the
-    three keys. Taller by the name's lines past two."""
+def legend_png(lim, title, texts=None):
+    """Google Earth's legend: the layer's name (which map: first look or 7-day, its dates), the color bar, the
+    three keys. Taller by the name's lines past two. texts: a list that gets every text drawn."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     from matplotlib.cm import ScalarMappable
     from matplotlib.patches import Rectangle
-    cmap, norm, bounds = colour_scale(lim)
+    cmap, norm, bounds = color_scale(lim)
     lines = textwrap.wrap(title, 34)
     H0 = 2.2                                              # inches below the name's first two lines
     H = H0 + 0.15 * max(0, len(lines) - 2)
@@ -1374,6 +1730,9 @@ def legend_png(lim, title):
         fig.text(0.16, fy(y + 0.035), lab, fontsize=8, va="center", color=INK)
     buf = io.BytesIO()
     fig.savefig(buf, format="png", dpi=100, facecolor=fig.get_facecolor())
+    if texts is not None:
+        from matplotlib.text import Text
+        texts += [t.get_text() for t in fig.findobj(Text) if t.get_text()]
     plt.close(fig)
     return buf.getvalue()
 
@@ -1381,7 +1740,7 @@ def legend_png(lim, title):
 def write_kmz(inp, output):
     """The significant-change map for Google Earth: a see-through PNG ground overlay placed with gx:LatLonQuad (its
     four UTM corners in latitude/longitude, geo_utm.py), the legend as a screen overlay; dem_aerial.write_kmz's
-    conventions (doc.kml first, written whole or not at all). -> {'quad', 'corners_utm', 'bytes'}."""
+    conventions (doc.kml first, written whole or not at all). -> {'quad', 'corners_utm', 'bytes', 'legend_texts'}."""
     from PIL import Image
     diff, sig, h, lim = inp["diff"], inp["sig"], inp["h"], inp["lim"]
     epsg = inp["epsg"]
@@ -1391,7 +1750,7 @@ def write_kmz(inp, output):
         raise ValueError("no compared cells")
     rows, cols = np.flatnonzero(ok.any(axis=1)), np.flatnonzero(ok.any(axis=0))
     r0, r1, c0, c1 = rows[0], rows[-1] + 1, cols[0], cols[-1] + 1
-    cmap, norm, _ = colour_scale(lim)
+    cmap, norm, _ = color_scale(lim)
     sub, sok, dok = sig[r0:r1, c0:c1], s_ok[r0:r1, c0:c1], ok[r0:r1, c0:c1]
     rgba = (cmap(norm(np.clip(np.where(sok, sub, 0.0), -lim, lim))) * 255).astype(np.uint8)
     rgba[..., 3] = np.where(sok, 235, 0)
@@ -1414,11 +1773,16 @@ def write_kmz(inp, output):
     name = inp.get("kmz_name") or inp["title"]          # which map: post3's first look, post7's, the windows
     desc = (f"<b>{esc(name)}</b><br/>" + (f"<b>{esc(inp['tag'])}</b><br/>" if inp.get("tag") else "")
             + f"{esc(inp['subtitle'])}<br/>{esc(rec['verdict'])}: {esc(rec['verdict_sentence'])}<br/>"
-            f"{esc(t['lost'])}<br/>{esc(t['gained'])}<br/>{esc(t['change'])}<br/>{esc(t['share'])}<br/>"
+            f"{esc(t['lost'])}<br/>{esc(t['gained'])}<br/>"
+            + (f"{esc(t['net_sentence'])}<br/>" if t.get("net_sentence") else "")
+            + f"{esc(t['change'])}<br/>{esc(t['share'])}<br/>"
             + "".join(f"<b>Caution:</b> {esc(x)}<br/>" for x in rec["cautions"])
             + f"Red: sand lost (beach lower); blue: sand gained (higher); darker = more (scale ±{lim:g} m); light "
-              "grey: measured, no clear change; clear: not measured (dune, upper beach, water). Intertidal beach "
-              f"only.<br/>Frame: {esc(station_env.frame_label(epsg))}; {esc(geo_utm.DATUM_NOTE)}. Google Earth's "
+              "gray: measured, no clear change; clear: not measured (dune, upper beach, water). Intertidal beach "
+              "only." + (f" Volumes per meter of beach cover only the measured intertidal width (about "
+                         f"{fmt_num(rec['headline']['width_m'])} m across here), not the whole beach profile: not a "
+                         "sediment budget." if has_per_m(rec["headline"]) else "")
+            + f"<br/>Frame: {esc(station_env.frame_label(epsg))}; {esc(geo_utm.DATUM_NOTE)}. Google Earth's "
               "own imagery is of its own date: the beach has changed since.")
     kml = ('<?xml version="1.0" encoding="UTF-8"?>\n'
            '<kml xmlns="http://www.opengis.net/kml/2.2" xmlns:gx="http://www.google.com/kml/ext/2.2">\n'
@@ -1432,12 +1796,14 @@ def write_kmz(inp, output):
            f'<size x="0" y="0" xunits="pixels" yunits="pixels"/></ScreenOverlay>\n'
            "</Document></kml>\n")
     tmp = Path(str(output) + ".part")
+    legend_texts = []
     with zipfile.ZipFile(str(tmp), "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("doc.kml", kml)                       # first: Google Earth opens the first .kml
         z.writestr("change.png", buf.getvalue())
-        z.writestr("legend.png", legend_png(lim, name))
+        z.writestr("legend.png", legend_png(lim, name, legend_texts))
     os.replace(str(tmp), str(output))
-    return {"quad": list(zip(lon, lat)), "corners_utm": list(zip(cE, cN)), "bytes": Path(output).stat().st_size}
+    return {"quad": list(zip(lon, lat)), "corners_utm": list(zip(cE, cN)), "bytes": Path(output).stat().st_size,
+            "legend_texts": legend_texts}
 
 
 # ---------------------------------------------------------------------
@@ -1476,7 +1842,7 @@ def draw_all(inp):
     rec = inp["rec"]
     js = {"part": inp.get("part"), "title": inp["title"], "verdict": rec["verdict"],
           "verdict_sentence": rec["verdict_sentence"], "headline": rec["headline"], "cautions": rec["cautions"],
-          "in_short": rec["in_short"], "colour_limit_m": inp["lim"], "seaward_deg": inp["az"],
+          "in_short": rec["in_short"], "color_limit_m": inp["lim"], "seaward_deg": inp["az"],
           "seaward_from": inp["az_how"], "photo": inp["photo_text"] if inp["photo"] is not None else None,
           "png": Path(names["png"]).name if Path(names["png"]).exists() else None,
           "kmz": Path(names["kmz"]).name if Path(names["kmz"]).exists() else None,
@@ -1484,12 +1850,28 @@ def draw_all(inp):
     t = Path(str(names["json"]) + ".part")
     t.write_text(json.dumps(js, indent=1, default=str) + "\n")
     os.replace(str(t), str(names["json"]))
-    out.append(f"{rec['verdict']}: " + "; ".join(rec["in_short"][1:3]))
+    out.append(f"{rec['verdict']}: " + " ".join(rec["in_short"][1:3]))
     for c in rec["cautions"]:
         out.append(f"caution: {c}")
     for n in inp.get("notes") or []:
         out.append(f"note: {n}")
     return rc, out
+
+
+def read_summary_json(p):
+    """A storm_summary_<part>.json (or storm_summary.json), read by any version: the color scale's limit under
+    color_limit_m (a page drawn before had colour_limit_m), and the headline's volumes per meter of beach None when
+    it was written before them. None when it does not read."""
+    js = read_json(p)
+    if not isinstance(js, dict):
+        return None
+    if "color_limit_m" not in js:
+        js["color_limit_m"] = js.pop("colour_limit_m", None)
+    hl = js.get("headline")
+    if isinstance(hl, dict):
+        for k in PER_M_KEYS:
+            hl.setdefault(k, None)
+    return js
 
 
 def say(lines):
