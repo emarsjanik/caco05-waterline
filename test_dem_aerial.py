@@ -15,6 +15,13 @@ WHAT.
      square planted in the photo at a known UTM point lands on the PNG within
      1 px of where the axes put that point, on both maps; the same with the
      photo as fetch_aerial.py writes it (JPEG + world file + .json).
+  b2. the panel titles: on a long, narrow north-south strip like CACO-05's
+     (panels narrower than the one-line titles: the left title ran into the
+     right one) each goes onto two lines, inside the page, above its own
+     panel, below the subtitle, clear of the other title and panel; a panel
+     too narrow even for two lines gets a smaller size, never below 8 pt; on
+     a wide strip both keep their one-line 11 pt form and the band above the
+     panels is as before.
   c. the KMZ: a valid zip, doc.kml first, valid XML with a GroundOverlay
      (gx:LatLonQuad, dem.png RGBA, see-through where the DEM has no value),
      contour and waterline LineStrings clamped to the ground, a legend
@@ -394,6 +401,111 @@ def test_page_kmz(tmp):
     check("no grids: exit 1, an ERROR", rc == 1 and "ERROR" in out, out)
     test_photo_frames(d, stem, img, x0, ytop, px, eos)
     test_page_failure(d, stem, bm2, eos)
+
+
+def build_strip(d, ew_m, ns_m, n_lines=24):
+    """A straight beach ew_m east-west by ns_m north-south (2 m cells, every cell with a value), falling to the sea
+    across its short side (east for a north-south beach like CACO-05's, south for an east-west one): its grids and
+    _info.json in folder d, and waterlines along it in memory, as load_waterlines gives them (no ground file, no EO
+    file, no photo). -> (the DEM as load_dem gives it, lines)."""
+    d = Path(d)
+    d.mkdir(parents=True, exist_ok=True)
+    cell, x0, y0 = 2.0, 420040.0, 4638200.0
+    E, N = np.meshgrid(x0 + (np.arange(int(ew_m / cell)) + 0.5) * cell,
+                       y0 + (np.arange(int(ns_m / cell)) + 0.5) * cell)
+    north_south = ns_m > ew_m
+    width, length = (ew_m, ns_m) if north_south else (ns_m, ew_m)
+    s = (E - x0) if north_south else (y0 + ns_m - N)           # seaward, m
+    a = (N - y0) if north_south else (E - x0)                  # alongshore, m
+    dem = 2.2 - 3.4 * s / width + 0.15 * np.sin(a / 60.0)
+    stem = d / "dem_intertidal_7day"
+    write_asc(str(stem) + "_dem.asc", dem, x0, y0, cell)
+    write_asc(str(stem) + "_spread.asc", np.full_like(dem, 0.2), x0, y0, cell)
+    write_asc(str(stem) + "_count.asc", np.full_like(dem, 6.0), x0, y0, cell, nodata=0)
+    Path(str(stem) + "_info.json").write_text(json.dumps(
+        {"first_date": "2026-12-15", "last_date": "2026-12-21", "days": 7, "last_days": 7, "cell": cell}))
+    lines = []
+    for k in range(n_lines):
+        z = 1.8 - 3.0 * ((k * 0.37) % 1.0)
+        sl = (2.2 - z) / 3.4 * width
+        av = np.linspace(0.05 * length, 0.95 * length, 80)
+        xy = (np.column_stack([np.full_like(av, x0 + sl), y0 + av]) if north_south
+              else np.column_stack([x0 + av, np.full_like(av, y0 + ns_m - sl)]))
+        ep = T0 + k * 4 * 3600
+        lines.append({"cam": "c1" if k % 2 == 0 else "c2", "frame": f"{ep}.CACO05.c{k % 2 + 1}.timex.jpg",
+                      "epoch": ep, "z": float(z), "segs": [xy]})
+    return dem_aerial.load_dem(stem), lines
+
+
+def title_problems(lay):
+    """What is wrong with the two panel titles as drawn (pixel boxes (x0, y0, x1, y1) from the top-left): [] when
+    each is inside the page, starts at its own panel's left edge, sits above the panels and below the subtitle,
+    and the left one stops before the right panel (and so the right title) starts; the right one stays within its
+    panel."""
+    (ta, tb), (pa, pb) = [t["bbox_px"] for t in lay["titles"]], [p["bbox_px"] for p in lay["panels"]]
+    W, H = lay["size_px"]
+    sub = lay["subtitle_px"]
+    bad = []
+    for name, t, p in (("left", ta, pa), ("right", tb, pb)):
+        if t[0] < 0 or t[1] < 0 or t[2] > W or t[3] > H:
+            bad.append(f"{name} title outside the page {t}")
+        if abs(t[0] - p[0]) > 1.0:
+            bad.append(f"{name} title not at its panel's left edge {t} {p}")
+        if t[3] > min(pa[1], pb[1]):
+            bad.append(f"{name} title over the panels {t}")
+        if t[1] <= sub[3]:
+            bad.append(f"{name} title over the subtitle {t} {sub}")
+    if ta[2] >= pb[0] or ta[2] >= tb[0]:
+        bad.append(f"the left title runs into the right panel or title {ta} {tb} {pb}")
+    if tb[2] > pb[2] + 0.5:
+        bad.append(f"the right title runs past its panel {tb} {pb}")
+    return bad
+
+
+def test_panel_titles(tmp):
+    print("b2. the panel titles fit their panels")
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import dem_figure
+    with plt.rc_context(dem_figure.PAGE_RC):
+        f, measure = dem_aerial.text_measure(plt)
+        one = [measure(t, dem_aerial.PANEL_TITLE_PT)[0] * dem_aerial.DPI for t in dem_aerial.PANEL_TITLES]
+        t1, pt1, _ = dem_aerial.fit_panel_title(dem_aerial.PANEL_TITLES[0], 1.4, measure)
+        w1 = measure(t1, pt1)[0]
+        t2, pt2, _ = dem_aerial.fit_panel_title(dem_aerial.PANEL_TITLES[0], 0.4, measure)
+        plt.close(f)
+
+    # CACO-05's 7-day DEM: a strip ~60 m wide and 500 m long, north-south (the 3:1 limit of the maps' shape)
+    d_, lines = build_strip(Path(tmp) / "narrow", 60, 500)
+    page = Path(tmp) / "narrow" / "dem_intertidal_7day_dem_aerial.png"
+    lay = dem_aerial.draw_page(d_, None, lines, "", [], page, "CACO05 Marconi Beach", EPSG)
+    (pa, pb), (ta, tb) = [p["bbox_px"] for p in lay["panels"]], lay["titles"]
+    check("a CACO-05-like north-south strip: panels narrower than the one-line titles (the case that overlapped)",
+          page.exists() and pb[2] - pb[0] < one[1] and pb[0] - pa[0] < one[0], (pa, pb, one))
+    check("... each title on two lines, broken between words, at 8-11 pt",
+          all(t["text"].count("\n") == 1 and t["text"].replace("\n", " ") == want
+              and 8 <= t["fontsize"] <= 11 for t, want in zip((ta, tb), dem_aerial.PANEL_TITLES)),
+          [(t["text"], t["fontsize"]) for t in (ta, tb)])
+    bad = title_problems(lay)
+    check("... inside the page, above its own panel, below the subtitle, clear of the other title and panel",
+          not bad, bad)
+
+    check("a panel too narrow even for two lines: those two lines smaller (half points) until they fit",
+          t1.count("\n") == 1 and 8 <= pt1 < 11 and w1 <= 1.4, (t1, pt1, w1))
+    check("... and never below 8 pt", t2.count("\n") == 1 and pt2 == dem_aerial.PANEL_TITLE_MIN_PT, (t2, pt2))
+
+    # a wide beach (east-west): the titles fit, the page as it always was
+    d_, lines = build_strip(Path(tmp) / "wide", 500, 60)
+    lay = dem_aerial.draw_page(d_, None, lines, "", [], Path(tmp) / "wide" / "page.png", "CACO05 Marconi Beach",
+                               EPSG)
+    check("a wide strip: both titles keep their one-line 11 pt form",
+          [(t["text"], t["fontsize"]) for t in lay["titles"]]
+          == [(t, dem_aerial.PANEL_TITLE_PT) for t in dem_aerial.PANEL_TITLES],
+          [(t["text"], t["fontsize"]) for t in lay["titles"]])
+    top = lay["panels"][0]["bbox_px"][1]
+    check("... the band above the panels as before (0.34 in), the titles clear of everything",
+          abs(top - (0.95 + 0.34) * dem_aerial.DPI) < 0.01 and not title_problems(lay), (top, title_problems(lay)))
 
 
 def no_photo_run(d, stem, eos, *extra):
@@ -900,6 +1012,7 @@ def main():
     try:
         test_geo()
         test_page_kmz(tmp)
+        test_panel_titles(tmp)
         test_fetch(tmp)
         test_cron(tmp)
         test_py38()

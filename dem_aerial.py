@@ -29,6 +29,9 @@ the aerial photo:
     CAL_EO_C1 / CAL_EO_C2) with a short line where each looks; a scale bar,
     a north arrow, the colour bar, and a caption with the photo's source and
     year ("the beach has changed since") and the DEM's dates.
+Each panel's title fits its own panel, measured as drawn: on a long, narrow
+beach (tall, thin panels) it goes onto two lines, and only if that is still
+too wide it is set smaller (not below 8 pt).
 The photo is the one fetch_aerial.py chose (MassGIS before NAIP, newest
 first) in the DEM's frame; one in another frame, or none, is no photo.
 
@@ -90,6 +93,14 @@ MAX_CAMERA_FROM_DEM_M = 600.0        # cameras farther than this from the DEM ar
 LINE_BREAK_M = 8.0                   # a waterline is broken where two of its points are farther apart
 KML_DEM_ALPHA = 215
 KMZ_UPSAMPLE = 4
+# The two panel titles: 11 pt bold on one line when they fit; a panel narrower than its title (a long, narrow
+# north-south beach such as CACO-05 makes tall, thin panels) gets it on two lines, and only when that is still too
+# wide a smaller size, never below PANEL_TITLE_MIN_PT. The left title may run on over the gap between the panels,
+# but stops this far short of the right panel, so the two never touch.
+PANEL_TITLES = ("Elevation (m NAVD88), contours every 0.5 m", "Waterlines of the same days, by camera")
+PANEL_TITLE_PT = 11.0
+PANEL_TITLE_MIN_PT = 8.0
+PANEL_TITLE_MARGIN_IN = 0.1
 
 
 # ---------------------------------------------------------------------
@@ -416,6 +427,47 @@ def _fmt_int(v, _pos=None):
     return f"{v:.0f}"
 
 
+def text_measure(plt, weight="bold"):
+    """(scratch figure, measure): measure(text, pt) -> (width, height) in inches of `text` as the page draws it,
+    taken from a matplotlib renderer at the page's dpi (call it inside the page's rc_context, so the fonts are the
+    page's), not guessed from the number of characters. Close the figure when done."""
+    fig = plt.figure(dpi=DPI)
+    renderer = fig.canvas.get_renderer()
+    probe = fig.text(0, 0, "", fontweight=weight)
+
+    def measure(text, pt):
+        probe.set_text(text)
+        probe.set_fontsize(pt)
+        bb = probe.get_window_extent(renderer)
+        return bb.width / DPI, bb.height / DPI
+    return fig, measure
+
+
+def fit_panel_title(text, width_in, measure, size=PANEL_TITLE_PT, min_size=PANEL_TITLE_MIN_PT):
+    """A panel title as it fits `width_in` inches. -> (text, pt, height in inches).
+    One line at `size` when it fits (the page as it always was). Else two lines broken between two words: after a
+    comma when both lines fit that way (the clause reads whole), else wherever the longer line is shortest. Else
+    those two lines (the shortest longer line) at a smaller size, in half points, down to `min_size` and no further:
+    a title that would need less is left at `min_size`, still readable, rather than shrunk to nothing."""
+    w, h = measure(text, size)
+    if w <= width_in:
+        return text, size, h
+    words = text.split()
+    cands = []
+    for i in range(1, len(words)):
+        a, b = " ".join(words[:i]), " ".join(words[i:])
+        wide = max(measure(a, size)[0], measure(b, size)[0])
+        too_wide = wide > width_in
+        cands.append((too_wide, too_wide or not a.endswith(","), wide, a + "\n" + b))
+    two = min(cands)[3] if cands else text
+    pt = size
+    while True:
+        w, h = measure(two, pt)
+        if w <= width_in or pt <= min_size:
+            return two, pt, h
+        pt = max(min_size, pt - 0.5)
+
+
 # ---------------------------------------------------------------------
 # The page
 # ---------------------------------------------------------------------
@@ -465,7 +517,8 @@ def page_text(d, photo, lines, line_note, cams, station, epsg, extent, gamma, ph
 
 def draw_page(d, photo, lines, line_note, cams, output, station, epsg):
     """Draws the page. -> {'panels': [{'bbox_px': (x0, y0, x1, y1) from the top-left, 'xlim', 'ylim'}],
-    'size_px'} (for the tests: where a UTM point lands on the PNG)."""
+    'size_px', 'titles': [{'text', 'fontsize', 'bbox_px'}] (the two panel titles, as drawn), 'subtitle_px'}
+    (for the tests: where a UTM point lands on the PNG, and that the panel titles fit)."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -497,8 +550,21 @@ def draw_page(d, photo, lines, line_note, cams, output, station, epsg):
     title, sub, caps = page_text(d, photo, lines, line_note, vis, station, epsg, ext, gamma, covers)
     wrap = int((W - 0.4) * 72 / (9.5 * 0.5))
     cap_lines = [l for c in caps for l in textwrap.wrap(c, wrap)]
+    # The panel titles, measured as drawn: each must fit its own panel (the left one may also use the gap, up to a
+    # small margin before the right panel starts). On a long, narrow beach the panels are narrower than the titles,
+    # and the left title ran into the right one; fit_panel_title wraps them (or, failing that, sets them smaller).
+    # The band above the panels grows by what a second line adds, so a title stays as far above its panel as before
+    # and clear of the subtitle; titles that fit on one line leave the page exactly as it was.
+    with plt.rc_context(dem_figure.PAGE_RC):
+        mfig, measure = text_measure(plt)
+        try:
+            one_line = max(measure(t, PANEL_TITLE_PT)[1] for t in PANEL_TITLES)
+            ptitles = [fit_panel_title(PANEL_TITLES[0], pw + gap - PANEL_TITLE_MARGIN_IN, measure),
+                       fit_panel_title(PANEL_TITLES[1], pw, measure)]
+        finally:
+            plt.close(mfig)
     top = 0.95                                     # title block
-    head = 0.34                                    # panel titles
+    head = 0.34 + max(0.0, max(t[2] for t in ptitles) - one_line)   # panel titles (0.34 with one line)
     bottom = 0.42 + 0.19 * len(cap_lines) + 0.15
     H = top + head + ph + bottom
 
@@ -511,7 +577,7 @@ def draw_page(d, photo, lines, line_note, cams, output, station, epsg):
     with plt.rc_context(dem_figure.PAGE_RC):
         fig = plt.figure(figsize=(W, H), dpi=DPI, facecolor="white")
         fig.text(0.2 / W, 1 - 0.38 / H, title, fontsize=14, fontweight="bold", color=dem_figure.INK)
-        fig.text(0.2 / W, 1 - 0.68 / H, sub, fontsize=10.5, color=dem_figure.INK2)
+        sub_t = fig.text(0.2 / W, 1 - 0.68 / H, sub, fontsize=10.5, color=dem_figure.INK2)
         halo = [patheffects.withStroke(linewidth=2.6, foreground="white")]
         panels = []
         axes = []
@@ -535,10 +601,11 @@ def draw_page(d, photo, lines, line_note, cams, output, station, epsg):
             axes.append(ax)
             panels.append({"x_in": x, "top_in": top + head})
         ax_a, ax_b = axes
-        fig.text(left / W, 1 - (top + head - 0.1) / H, "Elevation (m NAVD88), contours every 0.5 m",
-                 fontsize=11, fontweight="bold", color=dem_figure.INK, va="bottom")
-        fig.text((left + pw + gap) / W, 1 - (top + head - 0.1) / H, "Waterlines of the same days, by camera",
-                 fontsize=11, fontweight="bold", color=dem_figure.INK, va="bottom")
+        title_ts = [
+            fig.text(left / W, 1 - (top + head - 0.1) / H, ptitles[0][0],
+                     fontsize=ptitles[0][1], fontweight="bold", color=dem_figure.INK, va="bottom"),
+            fig.text((left + pw + gap) / W, 1 - (top + head - 0.1) / H, ptitles[1][0],
+                     fontsize=ptitles[1][1], fontweight="bold", color=dem_figure.INK, va="bottom")]
         ax_a.set_ylabel(f"northing (m, {station_env.frame_label(epsg, short=True)})", fontsize=9)
         for ax in axes:
             ax.set_xlabel("easting (m)", fontsize=9)
@@ -641,16 +708,25 @@ def draw_page(d, photo, lines, line_note, cams, output, station, epsg):
                      color=dem_figure.INK2, va="top")
         fig.canvas.draw()
         out_px = []
+        Hpx = fig.bbox.height
         for ax in axes:
             bb = ax.get_window_extent()
-            Hpx = fig.bbox.height
             out_px.append({"bbox_px": (bb.x0, Hpx - bb.y1, bb.x1, Hpx - bb.y0), "xlim": ax.get_xlim(),
                            "ylim": ax.get_ylim()})
+        renderer = fig.canvas.get_renderer()
+        titles_px = []
+        for t in title_ts:
+            bb = t.get_window_extent(renderer)
+            titles_px.append({"text": t.get_text(), "fontsize": t.get_fontsize(),
+                              "bbox_px": (bb.x0, Hpx - bb.y1, bb.x1, Hpx - bb.y0)})
+        bb = sub_t.get_window_extent(renderer)
+        sub_px = (bb.x0, Hpx - bb.y1, bb.x1, Hpx - bb.y0)
         tmp = Path(str(output) + ".part")
         fig.savefig(str(tmp), dpi=DPI, format="png", facecolor="white")
         plt.close(fig)
     os.replace(str(tmp), str(output))
-    return {"panels": out_px, "size_px": (int(round(W * DPI)), int(round(H * DPI))), "extent": ext}
+    return {"panels": out_px, "size_px": (int(round(W * DPI)), int(round(H * DPI))), "extent": ext,
+            "titles": titles_px, "subtitle_px": sub_px}
 
 
 # ---------------------------------------------------------------------
