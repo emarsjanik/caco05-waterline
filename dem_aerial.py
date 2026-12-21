@@ -95,12 +95,12 @@ KML_DEM_ALPHA = 215
 KMZ_UPSAMPLE = 4
 # The two panel titles: 11 pt bold on one line when they fit; a panel narrower than its title (a long, narrow
 # north-south beach such as CACO-05 makes tall, thin panels) gets it on two lines, and only when that is still too
-# wide a smaller size, never below PANEL_TITLE_MIN_PT. The left title may run on over the gap between the panels,
-# but stops this far short of the right panel, so the two never touch.
+# wide a smaller size, never below PANEL_TITLE_MIN_PT. Each title fits its own panel's width, the left one too:
+# letting it run on over the gap between the panels left it ending a few pixels before the right title, and the two
+# headings read as one run-on line.
 PANEL_TITLES = ("Elevation (m NAVD88), contours every 0.5 m", "Waterlines of the same days, by camera")
 PANEL_TITLE_PT = 11.0
 PANEL_TITLE_MIN_PT = 8.0
-PANEL_TITLE_MARGIN_IN = 0.1
 
 
 # ---------------------------------------------------------------------
@@ -550,8 +550,8 @@ def draw_page(d, photo, lines, line_note, cams, output, station, epsg):
     title, sub, caps = page_text(d, photo, lines, line_note, vis, station, epsg, ext, gamma, covers)
     wrap = int((W - 0.4) * 72 / (9.5 * 0.5))
     cap_lines = [l for c in caps for l in textwrap.wrap(c, wrap)]
-    # The panel titles, measured as drawn: each must fit its own panel (the left one may also use the gap, up to a
-    # small margin before the right panel starts). On a long, narrow beach the panels are narrower than the titles,
+    # The panel titles, measured as drawn: each must fit its own panel (the left one not counting the gap, so it
+    # never ends just short of the right title). On a long, narrow beach the panels are narrower than the titles,
     # and the left title ran into the right one; fit_panel_title wraps them (or, failing that, sets them smaller).
     # The band above the panels grows by what a second line adds, so a title stays as far above its panel as before
     # and clear of the subtitle; titles that fit on one line leave the page exactly as it was.
@@ -559,8 +559,7 @@ def draw_page(d, photo, lines, line_note, cams, output, station, epsg):
         mfig, measure = text_measure(plt)
         try:
             one_line = max(measure(t, PANEL_TITLE_PT)[1] for t in PANEL_TITLES)
-            ptitles = [fit_panel_title(PANEL_TITLES[0], pw + gap - PANEL_TITLE_MARGIN_IN, measure),
-                       fit_panel_title(PANEL_TITLES[1], pw, measure)]
+            ptitles = [fit_panel_title(t, pw, measure) for t in PANEL_TITLES]
         finally:
             plt.close(mfig)
     top = 0.95                                     # title block
@@ -708,7 +707,12 @@ def draw_page(d, photo, lines, line_note, cams, output, station, epsg):
                      color=dem_figure.INK2, va="top")
         fig.canvas.draw()
         out_px = []
-        Hpx = fig.bbox.height
+        # Boxes in the PNG's pixels, counted from its top. matplotlib draws on a whole number of pixels: the figure's
+        # height is cut down to one (3.3, the station's, even makes 1741.000 px into 1740), and the PNG's rows count
+        # from the top of that canvas. Measured from the figure's fractional height instead, the boxes were off by
+        # the cut, up to a pixel (a wrapped panel title adds 24.7 px to the page, and on 3.3 the photo test's square
+        # then lay 1.2 px from where the axes put it, though the photo was where it should be).
+        Hpx = np.asarray(fig.canvas.buffer_rgba()).shape[0]
         for ax in axes:
             bb = ax.get_window_extent()
             out_px.append({"bbox_px": (bb.x0, Hpx - bb.y1, bb.x1, Hpx - bb.y0), "xlim": ax.get_xlim(),

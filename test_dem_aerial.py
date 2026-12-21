@@ -17,11 +17,14 @@ WHAT.
      photo as fetch_aerial.py writes it (JPEG + world file + .json).
   b2. the panel titles: on a long, narrow north-south strip like CACO-05's
      (panels narrower than the one-line titles: the left title ran into the
-     right one) each goes onto two lines, inside the page, above its own
-     panel, below the subtitle, clear of the other title and panel; a panel
-     too narrow even for two lines gets a smaller size, never below 8 pt; on
-     a wide strip both keep their one-line 11 pt form and the band above the
-     panels is as before.
+     right one) each goes onto two lines, still at 11 pt, inside the page,
+     above its own panel and within its width, below the subtitle, clear of
+     the other title and panel; on a strip in between (a panel a little
+     narrower than the left title, though the gap would hold it) the left
+     title goes onto two lines too, not over the gap; a panel too narrow even
+     for two lines gets the largest half-point size that fits, never below
+     8 pt; on a wide strip both keep their one-line 11 pt form and the band
+     above the panels is as before.
   c. the KMZ: a valid zip, doc.kml first, valid XML with a GroundOverlay
      (gx:LatLonQuad, dem.png RGBA, see-through where the DEM has no value),
      contour and waterline LineStrings clamped to the ground, a legend
@@ -439,9 +442,8 @@ def build_strip(d, ew_m, ns_m, n_lines=24):
 
 def title_problems(lay):
     """What is wrong with the two panel titles as drawn (pixel boxes (x0, y0, x1, y1) from the top-left): [] when
-    each is inside the page, starts at its own panel's left edge, sits above the panels and below the subtitle,
-    and the left one stops before the right panel (and so the right title) starts; the right one stays within its
-    panel."""
+    each is inside the page, starts at its own panel's left edge, sits above the panels and below the subtitle, and
+    stays within its own panel's width (so the left one also stops before the right panel and title start)."""
     (ta, tb), (pa, pb) = [t["bbox_px"] for t in lay["titles"]], [p["bbox_px"] for p in lay["panels"]]
     W, H = lay["size_px"]
     sub = lay["subtitle_px"]
@@ -455,10 +457,10 @@ def title_problems(lay):
             bad.append(f"{name} title over the panels {t}")
         if t[1] <= sub[3]:
             bad.append(f"{name} title over the subtitle {t} {sub}")
+        if t[2] > p[2] + 0.5:
+            bad.append(f"the {name} title runs past its panel {t} {p}")
     if ta[2] >= pb[0] or ta[2] >= tb[0]:
         bad.append(f"the left title runs into the right panel or title {ta} {tb} {pb}")
-    if tb[2] > pb[2] + 0.5:
-        bad.append(f"the right title runs past its panel {tb} {pb}")
     return bad
 
 
@@ -471,8 +473,10 @@ def test_panel_titles(tmp):
     with plt.rc_context(dem_figure.PAGE_RC):
         f, measure = dem_aerial.text_measure(plt)
         one = [measure(t, dem_aerial.PANEL_TITLE_PT)[0] * dem_aerial.DPI for t in dem_aerial.PANEL_TITLES]
-        t1, pt1, _ = dem_aerial.fit_panel_title(dem_aerial.PANEL_TITLES[0], 1.4, measure)
+        # 1.5 in: the two lines fit at 9.5 pt but not at 10, so the size is a half point, the largest that fits
+        t1, pt1, _ = dem_aerial.fit_panel_title(dem_aerial.PANEL_TITLES[0], 1.5, measure)
         w1 = measure(t1, pt1)[0]
+        w1_up = measure(t1, pt1 + 0.5)[0]           # the next half point up, which must not fit
         t2, pt2, _ = dem_aerial.fit_panel_title(dem_aerial.PANEL_TITLES[0], 0.4, measure)
         plt.close(f)
 
@@ -483,16 +487,39 @@ def test_panel_titles(tmp):
     (pa, pb), (ta, tb) = [p["bbox_px"] for p in lay["panels"]], lay["titles"]
     check("a CACO-05-like north-south strip: panels narrower than the one-line titles (the case that overlapped)",
           page.exists() and pb[2] - pb[0] < one[1] and pb[0] - pa[0] < one[0], (pa, pb, one))
-    check("... each title on two lines, broken between words, at 8-11 pt",
+    # two lines are enough on this strip, so the size stays 11 pt: a smaller size only when two lines still do not fit
+    check("... each title on two lines, broken between words, still at 11 pt (two lines fit, so no smaller)",
           all(t["text"].count("\n") == 1 and t["text"].replace("\n", " ") == want
-              and 8 <= t["fontsize"] <= 11 for t, want in zip((ta, tb), dem_aerial.PANEL_TITLES)),
+              and t["fontsize"] == dem_aerial.PANEL_TITLE_PT for t, want in zip((ta, tb), dem_aerial.PANEL_TITLES)),
           [(t["text"], t["fontsize"]) for t in (ta, tb)])
     bad = title_problems(lay)
     check("... inside the page, above its own panel, below the subtitle, clear of the other title and panel",
           not bad, bad)
 
-    check("a panel too narrow even for two lines: those two lines smaller (half points) until they fit",
-          t1.count("\n") == 1 and 8 <= pt1 < 11 and w1 <= 1.4, (t1, pt1, w1))
+    # a strip between the two (maps about 2.66:1, panels ~485 px wide): the panels are a little narrower than the
+    # one-line left title (500 px on matplotlib 3.11, 504 px on 3.3), but the panel plus the gap less 0.1 in would
+    # hold it, which is where it used to be allowed to run; it must still fit its own panel, not end a few pixels
+    # before the right title (the two headings then read as one line)
+    d_, lines = build_strip(Path(tmp) / "between", 94, 300)
+    lay = dem_aerial.draw_page(d_, None, lines, "", [], Path(tmp) / "between" / "page.png", "CACO05 Marconi Beach",
+                               EPSG)
+    (pa, pb), (ta, tb) = [p["bbox_px"] for p in lay["panels"]], lay["titles"]
+    gap_px = pb[0] - pa[2]
+    check("a strip between narrow and wide (94 x 300 m): the left one-line title wider than its panel, narrower than"
+          " the panel and the gap less 0.1 in; the right one fits",
+          pa[2] - pa[0] < one[0] <= pa[2] - pa[0] + gap_px - 0.1 * dem_aerial.DPI and one[1] <= pb[2] - pb[0],
+          (pa, pb, one))
+    check("... the left title on two lines at 11 pt, the right one on one line at 11 pt",
+          [(t["text"].count("\n"), t["text"].replace("\n", " "), t["fontsize"]) for t in (ta, tb)]
+          == [(1, dem_aerial.PANEL_TITLES[0], dem_aerial.PANEL_TITLE_PT),
+              (0, dem_aerial.PANEL_TITLES[1], dem_aerial.PANEL_TITLE_PT)],
+          [(t["text"], t["fontsize"]) for t in (ta, tb)])
+    bad = title_problems(lay)
+    check("... each within its own panel, clear of the other title, the panels and the subtitle", not bad, bad)
+
+    check("a panel too narrow even for two lines: those two lines smaller (half points) until they fit, the largest"
+          " half point that does (11 pt and the next one up do not)",
+          t1.count("\n") == 1 and 8 <= pt1 < 11 and w1 <= 1.5 < w1_up, (t1, pt1, w1, w1_up))
     check("... and never below 8 pt", t2.count("\n") == 1 and pt2 == dem_aerial.PANEL_TITLE_MIN_PT, (t2, pt2))
 
     # a wide beach (east-west): the titles fit, the page as it always was
@@ -503,9 +530,11 @@ def test_panel_titles(tmp):
           [(t["text"], t["fontsize"]) for t in lay["titles"]]
           == [(t, dem_aerial.PANEL_TITLE_PT) for t in dem_aerial.PANEL_TITLES],
           [(t["text"], t["fontsize"]) for t in lay["titles"]])
+    # the boxes count from the top of the PNG, whose whole-pixel canvas is up to a pixel shorter than the figure
+    # (draw_page), so the panel's top is 0.95 + 0.34 in down less that cut; a second title line would add ~25 px
     top = lay["panels"][0]["bbox_px"][1]
     check("... the band above the panels as before (0.34 in), the titles clear of everything",
-          abs(top - (0.95 + 0.34) * dem_aerial.DPI) < 0.01 and not title_problems(lay), (top, title_problems(lay)))
+          -1.0 < top - (0.95 + 0.34) * dem_aerial.DPI <= 0.01 and not title_problems(lay), (top, title_problems(lay)))
 
 
 def no_photo_run(d, stem, eos, *extra):
